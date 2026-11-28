@@ -1,0 +1,33 @@
+# This machine's SDK path
+local.properties
+
+# Gradle and Kotlin build output and caches
+.gradle/
+.kotlin/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+
+# Signing keys and their passwords
+*.jks
+*.keystore
+keystore.properties
+
+# Python tools
+__pycache__/
+*.pyc
+
+# Built APKs (they go on GitHub releases, not in the tree)
+dist/
+*.apk
+
+# Test fixtures dumped from the desktop's caches: real lyrics and captions,
+# hundreds of MB. Kept on the machine that made them; tests skip without them.
+# Remake with android/tools/dump_goldens.py.
+android/**/src/test/resources/goldens/
+android/core/sources/src/test/resources/yt_captions/

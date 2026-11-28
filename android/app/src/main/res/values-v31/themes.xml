@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MildLyrics" parent="android:Theme.Material.NoActionBar">
+        <!-- The app's own ground (Mild.BASE), so a start goes from this
+             straight into the first screen rather than black, then it. -->
+        <item name="android:windowBackground">@color/mild_base</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">always</item>
+        <item name="android:windowSplashScreenBackground">@color/mild_base</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_none</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/mild_base</item>
+    </style>
+</resources>

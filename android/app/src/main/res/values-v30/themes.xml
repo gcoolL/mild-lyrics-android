@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MildLyrics" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <!--
+          `always` rather than `shortEdges` from API 30: it lets the window
+          use the cutout area on every edge, which is what a phone held
+          sideways needs. `shortEdges` below it is the same intent as far as
+          that platform can express it.
+        -->
+        <item name="android:windowLayoutInDisplayCutoutMode">always</item>
+    </style>
+</resources>

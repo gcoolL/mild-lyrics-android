@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- No action bar: the lyrics draw to the edges, and the header is ours. -->
+    <style name="Theme.MildLyrics" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <!--
+          The artwork is allowed under the camera cutout, in both
+          orientations, because that is the look. Everything that SAYS
+          anything is kept inside safeDrawing by the screen itself, so the
+          words never land under it.
+        -->
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>

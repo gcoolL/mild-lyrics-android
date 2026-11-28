@@ -1,0 +1,189 @@
+package lyrics.connect
+
+import okhttp3.OkHttpClient
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import kotlin.test.*
+
+/** Two sessions over loopback, each with a pretend player. */
+class SessionTest {
+    class Player(val name: String) : Hands {
+        @Volatile var row: Row? = null
+        @Volatile var playing = false
+        @Volatile var pos = 0.0
+        @Volatile var queue = listOf<Row>()
+        val did = java.util.concurrent.CopyOnWriteArrayList<String>()
+        fun now() = Now(row, row?.let { "${it.title}|${it.artist}" }.orEmpty(), playing, pos, 200.0, 0.5,
+            queue, "q${queue.size}", if (row != null) "lk-${row!!.title}" else "",
+            { "<tt>${row?.title}</tt>" }, "Test source")
+        override fun toggle() { playing = !playing; did += "toggle" }
+        override fun play(on: Boolean) { playing = on; did += "play=$on" }
+        override fun next() { did += "next" }
+        override fun previous() { did += "prev" }
+        override fun seek(to: Double) { pos = to; did += "seek=${"%.1f".format(to)}" }
+        override fun volume(v: Double) { did += "vol=$v" }
+        override fun jump(i: Int) { did += "jump=$i" }
+        override fun playRows(rows: List<Row>, pos: Double, playing: Boolean) {
+            row = rows[0]; queue = rows.drop(1); this.pos = 0.0; this.playing = playing; did += "rows=${rows[0].title}"
+        }
+        /** A real player's pause lands a moment after it is asked for; this one, after [pauseLag] ms. */
+        @Volatile var pauseLag = 0L
+        override fun pause() {
+            did += "pause"
+            if (pauseLag == 0L) playing = false
+            else Thread { Thread.sleep(pauseLag); playing = false }.start()
+        }
+        override fun toast(text: String) { did += "toast:$text" }
+    }
+
+    class Mem(override val me: String, override var name: String) : Keep {
+        override var key: ByteArray? = null
+        override var on = false
+        override var cloud = false
+        override var known: Map<String, Pair<String, String>> = emptyMap()
+    }
+
+    private fun waitFor(what: String, secs: Double = 8.0, ok: () -> Boolean) {
+        val end = mono() + secs
+        while (mono() < end) { if (ok()) return; Thread.sleep(50) }
+        fail("timed out: $what")
+    }
+
+    @Test fun pairPlayCommandAndHandOver() {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val pa = Player("A"); val pb = Player("B")
+        val ka = Mem("aaaa000000000001", "Phone A"); val kb = Mem("bbbb000000000002", "PC B")
+        val a = Session(ka, pa, http, "phone", broadcasts = { emptyList() }, port = 45311,
+            hints = listOf(InetSocketAddress(lo, 45312)))
+        val b = Session(kb, pb, http, "pc", broadcasts = { emptyList() }, port = 45312,
+            hints = listOf(InetSocketAddress(lo, 45311)))
+        val code = a.newKey()
+        assertTrue(b.useCode("scan: $code"))
+        try {
+            waitFor("linked") { a.deviceList().any { it.online && !it.here } && b.deviceList().any { it.online && !it.here } }
+            assertEquals("PC B", a.deviceList()[1].name)
+
+            // A plays: it becomes the playing device; B sees it, its lyrics and its queue.
+            pa.row = Row("Song One", "Someone", "Album", 200.0, yt = "abc123def45")
+            pa.queue = listOf(Row("Song Two", "Someone"), Row("Song Three", "Else"))
+            pa.playing = true; pa.pos = 12.0
+            val feed = Thread { while (!Thread.currentThread().isInterrupted) { a.update(pa.now()); b.update(pb.now()); runCatching { Thread.sleep(50) } } }
+            feed.isDaemon = true; feed.start()
+            waitFor("B hears A") { b.playing()?.title == "Song One" }
+            waitFor("lyrics") { b.lyrics?.second == "<tt>Song One</tt>" }
+            waitFor("queue") { b.playing()?.queue?.size == 2 }
+            assertEquals(ka.me, b.active)
+            assertTrue(kotlin.math.abs(b.playing()!!.position() - 12.0) < 1.0)
+
+            // A song picked on B plays on A (Spotify Connect's way), with what follows it.
+            b.playThere(listOf(Row("Picked On B", "Someone"), Row("Then This", "Someone")))
+            waitFor("picked there") { "rows=Picked On B" in pa.did }
+            assertEquals(listOf("Then This"), pa.queue.map { it.title })
+            pa.playing = true
+
+            // B steers A.
+            b.command("toggle")
+            waitFor("toggled") { "toggle" in pa.did }
+            b.command("seek", 50.0)
+            waitFor("seeked") { "seek=50.0" in pa.did }
+
+            // B takes the playing over: A pauses, B plays A's song and queue from A's place. A's pause
+            // lands late, as a real player's does: that must not read as A starting again.
+            pa.playing = true
+            pa.pauseLag = 600
+            b.takeHere()
+            waitFor("handed") { pb.row?.title == "Picked On B" && "pause" in pa.did }
+            assertEquals(listOf("Then This"), pb.queue.map { it.title })
+            assertEquals(kb.me, b.active)
+            waitFor("A follows B") { a.active == kb.me && a.playing()?.title == "Picked On B" }
+            Thread.sleep(1500)
+            assertEquals(kb.me, a.active, "A took the playing back from its own late pause")
+            assertEquals(kb.me, b.active)
+            waitFor("B seeked to A's place") { pb.did.any { it.startsWith("seek=") } }
+
+            // Disconnect keeps the key; connecting again finds B.
+            a.stop()
+            assertTrue(a.paired)
+            waitFor("B sees A gone") { b.deviceList().none { it.online && !it.here } }
+            a.start()
+            waitFor("relinked") { a.deviceList().any { it.online && !it.here } }
+            feed.interrupt()
+        } finally {
+            a.close(); b.close()
+        }
+    }
+
+    @Test fun followInsteadOfTakingOver() {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val pa = Player("A"); val pb = Player("B")
+        val ka = Mem("aaaa000000000011", "PC A"); val kb = Mem("bbbb000000000012", "Phone B")
+        val a = Session(ka, pa, http, "pc", broadcasts = { emptyList() }, port = 45321,
+            hints = listOf(InetSocketAddress(lo, 45322)))
+        val b = Session(kb, pb, http, "phone", broadcasts = { emptyList() }, port = 45322,
+            hints = listOf(InetSocketAddress(lo, 45321)))
+        val code = a.newKey()
+        assertTrue(b.useCode(code))
+        val feed = Thread { while (!Thread.currentThread().isInterrupted) { a.update(pa.now()); b.update(pb.now()); runCatching { Thread.sleep(50) } } }
+        feed.isDaemon = true
+        try {
+            waitFor("linked") { a.deviceList().any { it.online && !it.here } && b.deviceList().any { it.online && !it.here } }
+            pa.row = Row("On The PC", "Someone", length = 200.0); pa.playing = true; pa.pos = 30.0
+            feed.start()
+            waitFor("B hears A") { b.playing()?.title == "On The PC" }
+
+            // B stops following and plays its own song: A plays on, untouched.
+            b.detach(true)
+            waitFor("detached") { b.detached }
+            pb.row = Row("On The Phone", "Else", length = 180.0); pb.playing = true
+            Thread.sleep(1200)
+            assertNull(b.playing())
+            assertEquals(ka.me, b.active)
+            assertTrue(pa.playing && "pause" !in pa.did, "B took A over while not following")
+
+            // Follow: B shows A again and its own song pauses; A keeps its song.
+            b.follow()
+            waitFor("following") { !b.detached && b.playing()?.title == "On The PC" }
+            waitFor("B paused") { !pb.playing }
+            assertEquals("On The PC", pa.row?.title)
+            assertTrue(pa.playing)
+            // A paused longer than IDLE_TAKE: following must not turn into B claiming it.
+            pa.playing = false
+            Thread.sleep(5000)
+            assertEquals(ka.me, b.active)
+            assertEquals(ka.me, a.active)
+
+            // Not following, a tap on A sends B's own song there (not a "take" of A's own).
+            b.detach(true)
+            pb.playing = true
+            waitFor("detached again") { b.detached }
+            Thread.sleep(400)
+            b.handTo(ka.me)
+            waitFor("B's song on A") { pa.row?.title == "On The Phone" }
+            waitFor("A plays") { b.active == ka.me && b.playing()?.title == "On The Phone" }
+            feed.interrupt()
+        } finally {
+            feed.interrupt(); a.close(); b.close()
+        }
+    }
+
+    @Test fun foreignKeyNeverLinks() {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val a = Session(Mem("aaaa000000000003", "A"), Player("A"), http, broadcasts = { emptyList() }, port = 45321,
+            hints = listOf(InetSocketAddress(lo, 45322)))
+        val b = Session(Mem("bbbb000000000004", "B"), Player("B"), http, broadcasts = { emptyList() }, port = 45322,
+            hints = listOf(InetSocketAddress(lo, 45321)))
+        a.newKey(); b.newKey()
+        try {
+            Thread.sleep(4000)
+            assertTrue(a.deviceList().size == 1 && b.deviceList().size == 1)
+        } finally { a.close(); b.close() }
+    }
+
+    @Test fun packRoundTrip() {
+        val t = "<tt>" + "lyric line ".repeat(500) + "ü</tt>"
+        assertEquals(t, Session.unpack(Session.pack(t)))
+    }
+}

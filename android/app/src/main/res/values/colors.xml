@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Mild.BASE: the ground every screen is washed over. -->
+    <color name="mild_base">#FF1B1420</color>
+</resources>

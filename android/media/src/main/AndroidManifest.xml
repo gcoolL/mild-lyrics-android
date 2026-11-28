@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!--
+          The service does nothing. Its existence is the point: Android will
+          only hand out other apps' media sessions to a process that owns an
+          enabled notification listener, and getActiveSessions must be passed
+          the ComponentName of that listener. So this is declared, the reader
+          names it, and the person grants it once in Settings.
+        -->
+        <service
+            android:name=".MildNotificationListener"
+            android:exported="true"
+            android:label="Mild Lyrics"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

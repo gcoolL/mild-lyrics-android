@@ -1,0 +1,43 @@
+package lyrics.clock
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+/**
+ * Tapping a line, again and again: the player buffers after each seek and comes
+ * back to "Playing", and that return must not be measured as an unpause. It was,
+ * and the buffer's wait became a hold of a different size every tap.
+ */
+class SeekTest {
+    private fun r(status: String, pos: Double, at: Double, source: String = "") =
+        Reading(tid = "t", status = status, pos = pos, at = at, source = source)
+
+    @Test
+    fun aSeekThatBuffersLandsWhereThePlayerIs() {
+        for (wait in listOf(0.05, 0.2, 0.45, 0.8)) {
+            var t = 10.0
+            val clock = Clock(now = { t })
+            clock.apply(r("Playing", 30.0, t))
+            t += 1.0; clock.apply(r("Playing", 31.0, t))
+            t += 5.0; clock.apply(r("Playing", 36.0, t))
+            clock.seek(60.0)
+            // The player stands still while it buffers...
+            t += wait; clock.apply(r("Buffering", 60.0, t))
+            // ...and comes back exactly where it was asked to go.
+            t += 0.05; clock.apply(r("Playing", 60.0, t))
+            t += 0.5
+            assertEquals(60.5, clock.position(), 0.02, "after a ${wait}s buffer the words sit where the song is")
+        }
+    }
+
+    @Test
+    fun theBuiltInPlayerIsNeverHeldBack() {
+        var t = 10.0
+        val clock = Clock(now = { t })
+        clock.apply(r("Playing", 30.0, t, "local"))
+        t += 1.0; clock.apply(r("Paused", 31.0, t, "local"))
+        t += 5.0; clock.apply(r("Playing", 31.3, t, "local"))
+        t += 0.2; clock.apply(r("Playing", 31.5, t, "local"))
+        assertEquals(31.5, clock.position(), 0.02)
+    }
+}

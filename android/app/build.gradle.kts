@@ -72,6 +72,25 @@ android {
     }
 }
 
+// The licence texts the APK must carry (Kuromoji's dictionary asks for its
+// NO WARRANTY section to go with the program; the META-INF copies are
+// dropped by the packaging rule above): the repository's own files, packed
+// as assets/licences/.
+abstract class Licences : DefaultTask() {
+    @get:InputFiles abstract val texts: ConfigurableFileCollection
+    @get:OutputDirectory abstract val out: DirectoryProperty
+    @TaskAction fun copy() {
+        val dir = out.get().asFile.resolve("licences").apply { deleteRecursively(); mkdirs() }
+        texts.files.forEach { it.copyTo(dir.resolve(it.name)) }
+    }
+}
+val licences = tasks.register<Licences>("licences") {
+    texts.from(rootProject.file("../LICENSE"), rootProject.file("../THIRD_PARTY_NOTICES.md"))
+}
+androidComponents {
+    onVariants { v -> v.sources.assets?.addGeneratedSourceDirectory(licences, Licences::out) }
+}
+
 dependencies {
     implementation(project(":core:document"))
     implementation(project(":media"))

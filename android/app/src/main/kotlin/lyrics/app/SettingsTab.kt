@@ -382,7 +382,7 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
             }
 
             val version = remember { runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "" }
-            Section("About", "Mild Lyrics $version", listOf("Mild Lyrics", "Licences", "Per-output offsets", "version", "Debug report", "Copy")) {
+            Section("About", "Mild Lyrics $version", listOf("Mild Lyrics", "Licence", "Third-party notices", "Licences", "Per-output offsets", "version", "Debug report", "Copy")) {
                 Line("Debug report", "", rule = true) {
                     SmallButton("Copy") {
                         val text = Debug.report?.invoke() ?: "Mild Lyrics $version: nothing loaded yet\n\n" + Debug.ownLog()
@@ -394,8 +394,29 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
                 val devices = offsets.devices().filterValues { it != 0f }
                 if (devices.isNotEmpty())
                     Line("Per-output offsets", devices.entries.joinToString("\n") { "${it.key.substringAfter(':')}: ${signed(it.value)}" }, rule = true) {}
-                Line("Licences", "Free software under the AGPL-3.0. Outfit (SIL OFL 1.1); NewPipe Extractor (GPL-3.0); " +
-                     "Kuromoji (Apache-2.0); AndroidX and Media3 (Apache-2.0).") {}
+                // The AGPL's "Appropriate Legal Notices": copyright, no warranty, and the licence itself.
+                var reading by remember { mutableStateOf("") }
+                Nav("Licence", "Copyright (C) 2026 gc. Free software under the GNU AGPL, version 3, with NO WARRANTY",
+                    words = listOf("AGPL", "warranty", "copyright")) { reading = "LICENSE" }
+                PanelRule()
+                Nav("Third-party notices", "Code, fonts, data and libraries by others",
+                    words = listOf("Licences", "Outfit", "NewPipe", "Kuromoji", "AMLL", "Spicy Lyrics")) { reading = "THIRD_PARTY_NOTICES.md" }
+                if (reading.isNotEmpty()) {
+                    val text = remember(reading) {
+                        runCatching { ctx.assets.open("licences/$reading").bufferedReader().use { it.readText() } }
+                            .getOrDefault("Missing from this build: see github.com/gcoolL/mild-lyrics-android")
+                    }
+                    androidx.compose.material3.AlertDialog(onDismissRequest = { reading = "" },
+                        title = { Text(if (reading == "LICENSE") "Licence" else "Third-party notices") },
+                        text = {
+                            androidx.compose.foundation.text.selection.SelectionContainer {
+                                Text(text, fontSize = 12.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                     modifier = Modifier.heightIn(max = 460.dp)
+                                         .verticalScroll(androidx.compose.foundation.rememberScrollState()))
+                            }
+                        },
+                        confirmButton = { androidx.compose.material3.TextButton({ reading = "" }) { Text("Close") } })
+                }
             }
             if (q.isNotEmpty()) Text("Showing the settings that mention “${query.trim()}”.", color = Mild.t(0.5f), fontSize = 13.sp,
                                      modifier = Modifier.padding(top = 14.dp, start = 4.dp))

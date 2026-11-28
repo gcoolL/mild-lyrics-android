@@ -110,7 +110,7 @@ data class SongPage(
     val source: String = "",
     val kind: String = "",
     /** The lyric file's own credit lines: its source, who synced it. */
-    val credits: List<String> = emptyList(),
+    val credits: CreditBlock = CreditBlock(),
     /** Who wrote, produced, played on and engineered it -- the desktop's Credits card; null while unknown. */
     val song: lyrics.sources.SongCredits? = null,
     val onPerson: (lyrics.sources.Credit) -> Unit = {},
@@ -430,7 +430,7 @@ private fun SongPageBody(now: NowInfo, page: SongPage, h: Float, openLyrics: () 
             .clickable(enabled = now.album.isNotBlank(), onClick = page.onAlbum))
 
     val song = page.song
-    if (song != null || page.credits.isNotEmpty()) Column(card.padding(vertical = 16.dp)) {
+    if (song != null || page.credits.rows.isNotEmpty()) Column(card.padding(vertical = 16.dp)) {
         Row(Modifier.padding(start = 18.dp, end = 18.dp, bottom = 4.dp), verticalAlignment = Alignment.Bottom) {
             Text("Credits", color = Mild.INK, fontSize = 19.sp, fontWeight = FontWeight.Black)
             if (song != null) Text("from ${song.from}", color = Mild.INK.copy(alpha = 0.45f), fontSize = 12.5.sp,
@@ -449,10 +449,10 @@ private fun SongPageBody(now: NowInfo, page: SongPage, h: Float, openLyrics: () 
                                               fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        if (page.credits.isNotEmpty()) Column(Modifier.padding(start = 18.dp, end = 18.dp, top = if (song != null) 12.dp else 2.dp)) {
+        if (page.credits.rows.isNotEmpty()) Column(Modifier.padding(start = 18.dp, end = 18.dp, top = if (song != null) 12.dp else 2.dp)) {
             if (song != null) Text("LYRICS", color = Mild.INK.copy(alpha = 0.5f), fontSize = 12.sp, fontWeight = FontWeight.Bold,
                                    letterSpacing = 0.6.sp, modifier = Modifier.padding(bottom = 2.dp))
-            for (c in page.credits) Text(c, color = Mild.INK.copy(alpha = 0.7f), fontSize = 14.sp, fontWeight = FontWeight.Medium,
+            for ((n, c) in page.credits.rows.withIndex()) Text(linkedCredit(c, page.credits.links.getOrNull(n).orEmpty()), color = Mild.INK.copy(alpha = 0.7f), fontSize = 14.sp, fontWeight = FontWeight.Medium,
                                          lineHeight = 19.sp, modifier = Modifier.padding(vertical = 3.dp))
         }
     }
@@ -645,3 +645,19 @@ fun styleName(id: String) = STYLES.firstOrNull { it.first == id }?.second ?: id
 fun sizeStep(scale: Float) = when { scale < 0.91f -> "S"; scale > 1.1f -> "L"; else -> "M" }
 val SIZE_SCALE = mapOf("S" to 0.82f, "M" to 1.0f, "L" to 1.2f)
 
+/**
+ * One credit row with its names that have a page underlined and opening it,
+ * as the lyric column's credits do.
+ */
+private fun linkedCredit(row: String, links: List<Pair<String, String>>): androidx.compose.ui.text.AnnotatedString =
+    androidx.compose.ui.text.buildAnnotatedString {
+        // The picture's room after a name means nothing without the picture.
+        val text = row.replace(lyrics.render.FACE_GAP, "")
+        append(text)
+        val style = androidx.compose.ui.text.TextLinkStyles(androidx.compose.ui.text.SpanStyle(
+            color = Mild.INK, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline))
+        for ((name, url, cut) in lyrics.render.linkCuts(text, links)) {
+            if (!url.startsWith("https://") && !url.startsWith("http://")) continue
+            addLink(androidx.compose.ui.text.LinkAnnotation.Url(url, style), cut, cut + name.length)
+        }
+    }

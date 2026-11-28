@@ -253,6 +253,7 @@ private fun credits(root: El): Triple<List<String>, String, Map<String, String>>
     val head = root.children.firstOrNull { it.tag == "head" } ?: root
     val writers = mutableListOf<String>()
     var maker = ""
+    var login = ""
     val seen = mutableSetOf<String>()
     val said = linkedMapOf<String, String>()
     for (el in head.iter()) {
@@ -268,11 +269,16 @@ private fun credits(root: El): Triple<List<String>, String, Map<String, String>>
             val value = (el.attr("value") ?: "").trim()
             if (key == "ttmlAuthorGithubLogin" || key == "ttmlAuthor") {
                 if (maker.isEmpty()) maker = value
+                if (key == "ttmlAuthorGithubLogin" && login.isEmpty()) login = value
             } else if (key != null && AMLL_LABELS.containsKey(key) && value.isNotEmpty()) {
                 said.putIfAbsent(AMLL_LABELS[key]!!, value)
             }
         }
     }
+    // amll-ttml-db names its maker by GitHub login: their profile is the
+    // credit's link, as Spicy's own `url` is for its contributors.
+    if (maker.isNotEmpty() && maker == login && Regex("[A-Za-z0-9-]+").matches(login))
+        said["_maker_url"] = "https://github.com/$login"
     return Triple(writers, maker, said)
 }
 

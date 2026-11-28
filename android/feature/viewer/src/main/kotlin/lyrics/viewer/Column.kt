@@ -103,6 +103,10 @@ private class ColumnView(
     override val hideGaps get() = set.hideGaps
     override val adlibsWithLine get() = set.adlibsWithLine
     override var creditFaces: List<Pair<String, android.graphics.Bitmap>> = emptyList()
+    override var creditLinks: List<List<Pair<String, String>>> = emptyList()
+    override val creditHot = ArrayList<Pair<android.graphics.RectF, String>>()
+    /** The canvas's own matrix as the frame began, which [creditHot] is put back into. */
+    val frameMatrix = android.graphics.Matrix()
     override var browse = 0f
     override fun face(background: Boolean) = if (background) small else lead
     override fun romanFace(background: Boolean) = romanFace
@@ -402,6 +406,8 @@ fun LyricColumn(
     onToggle: (() -> Unit)? = null,
     onLongPress: ((Int, String) -> Unit)? = null,
     creditFaces: List<Pair<String, android.graphics.Bitmap>> = emptyList(),
+    /** Each credit's links as (text, page), by credit: the names that open a profile. */
+    creditLinks: List<List<Pair<String, String>>> = emptyList(),
     /** Draw with this renderer instead of the setting (review mode's own). */
     renderer: String? = null,
     /**
@@ -679,6 +685,13 @@ fun LyricColumn(
         // carries the current offset. Captured, a tap found the right box and
         // looked it up in the old list, sending the song somewhere else.
         onTap = { x, y ->
+            // A credited name with a page opens it, as a click does on the
+            // desktop's `credit_at`. A fingertip is wider than a pointer, so
+            // the box the ink took is met halfway.
+            val reach = 10f * view.density
+            view.creditHot.firstOrNull { (box, _) ->
+                x >= box.left - reach && x <= box.right + reach && y >= box.top - reach && y <= box.bottom + reach
+            }?.let { (_, url) -> openPage(ctx, url); return@lyricGestures }
             val now = view.lines
             val i = flow.lineAt(x, y - view.pinnedShift, view.scroll, view.anchor()) { k ->
                 now.getOrNull(k)?.start != null
@@ -756,6 +769,9 @@ fun LyricColumn(
             view.position = position
             view.palette = palette
             view.creditFaces = if (set.creditFaces) creditFaces else emptyList()
+            view.creditLinks = creditLinks
+            view.creditHot.clear()
+            @Suppress("DEPRECATION") c.getMatrix(view.frameMatrix)
             // The column aims where the song is ABOUT to be, by the reader's own
             // lead -- `focus_index` has taken it since the desktop had it, and
             // nothing here was passing it.
@@ -777,6 +793,12 @@ fun LyricColumn(
                 flow.paint(c, inset, size.width - 2 * inset, size.height.toInt(), position)
                 c.restore()
             } else flow.paint(c, inset, size.width - 2 * inset, size.height.toInt(), position)
+            // The links were placed through whatever the frame had moved the
+            // canvas by; a tap comes in the canvas's own terms.
+            if (view.creditHot.isNotEmpty()) {
+                val back = android.graphics.Matrix()
+                if (view.frameMatrix.invert(back)) for ((box, _) in view.creditHot) back.mapRect(box)
+            }
         } catch (t: Exception) {
             if (!paintFailed) android.util.Log.e("MildLyrics", "${flow.name} could not draw", t)
             paintFailed = true
@@ -856,4 +878,13 @@ private fun scrollBounds(view: ColumnView, flow: lyrics.render.Renderer): Pair<F
     val lo = rects.minOf { it.top } - a
     val hi = rects.maxOf { it.top + it.h } - a
     return lo to maxOf(lo, hi)
+}
+
+/** A credit's page, in whatever opens web pages; nothing happens where nothing can. */
+private fun openPage(ctx: android.content.Context, url: String) {
+    if (!url.startsWith("https://") && !url.startsWith("http://")) return
+    runCatching {
+        ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
 }

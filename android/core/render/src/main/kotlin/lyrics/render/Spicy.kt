@@ -817,6 +817,7 @@ class Spicy(private val v: View) : Renderer() {
             val w = cf.advance(row)
             val x = when (v.align) { "center" -> x0 + (width - w) / 2; "right" -> x0 + width - w; else -> x0 }
             c.drawText(row, x, y, paint)
+            drawCreditLinks(c, row, k, x, y, cf, if (k == 0) 120 else 88, v.creditLinks, v.creditHot)
             drawCreditFaces(c, row, x, y, cf, v.creditFaces)
             y += cf.height() * 1.4f
         }

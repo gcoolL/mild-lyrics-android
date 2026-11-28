@@ -47,6 +47,16 @@ interface View {
     /** Each credited person's round picture, by the name it follows in the credits. */
     val creditFaces: List<Pair<String, android.graphics.Bitmap>> get() = emptyList()
 
+    /** Each credit row's links as (text, page), by the credit it came from -- `credit_links`. */
+    val creditLinks: List<List<Pair<String, String>>> get() = emptyList()
+
+    /**
+     * Where the credit links were drawn this frame, on the canvas as it stood
+     * when the frame began, for a tap to find -- the desktop's `credit_hot`.
+     * Null where nothing will ask.
+     */
+    val creditHot: MutableList<Pair<android.graphics.RectF, String>>? get() = null
+
     /** The lines to draw, from the timeline. */
     val lines: List<Line>
 

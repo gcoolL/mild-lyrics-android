@@ -15,8 +15,8 @@ import lyrics.document.payload
 import lyrics.sources.Net
 import okhttp3.Request
 
-/** One credited person: the name the credits print, and their picture's URL or "". */
-data class Credited(val name: String, val avatar: String)
+/** One credited person: the name the credits print, their picture's URL or "", and their page or "". */
+data class Credited(val name: String, val avatar: String, val url: String = "")
 
 /**
  * Who made this sync and who uploaded it -- the desktop's `credited`. Spicy
@@ -28,10 +28,14 @@ fun credited(doc: JsonObject): Pair<List<Credited>, List<Credited>> {
     val makers = peopleOf(meta?.get("Maker")).ifEmpty {
         val name = (doc["_maker"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         val face = (doc["_maker_avatar"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        if (name.isNotEmpty()) listOf(Credited(name, face)) else peopleOf(doc["_maker"])
+        val page = (doc["_maker_url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (name.isNotEmpty()) listOf(Credited(name, face, webPage(page))) else peopleOf(doc["_maker"])
     }
     return makers to peopleOf(meta?.get("Uploader"))
 }
+
+/** Only a web page is a link: a credit must not open whatever a document says. */
+private fun webPage(url: String): String = url.takeIf { it.startsWith("https://") || it.startsWith("http://") }.orEmpty()
 
 /**
  * A credit slot as people, however many it holds -- `people_of`. An object, a
@@ -47,7 +51,14 @@ private fun peopleOf(v: JsonElement?): List<Credited> {
                 ((one["username"] ?: one["name"]) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
                 listOf("avatar", "avatarUrl").firstNotNullOfOrNull { k ->
                     (one[k] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                }.orEmpty())
+                }.orEmpty(),
+                // Spicy's contributors carry their profile as `url`; an older
+                // answer without it still has the id the page is made from.
+                webPage((one["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()).ifEmpty {
+                    (one["id"] as? JsonPrimitive)?.contentOrNull?.trim()
+                        ?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+                        ?.let { "https://spicylyrics.org/uid/$it" }.orEmpty()
+                })
             is JsonPrimitive -> Credited(one.contentOrNull?.trim().orEmpty(), "")
             else -> continue
         }

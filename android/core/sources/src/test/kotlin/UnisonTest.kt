@@ -5,6 +5,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+private val LINK_KEYS = setOf("_maker_url", "_maker_id", "_maker_avatar", "_unison_song")
+
 /** Unison against what Unison actually sent. */
 class UnisonTest {
 
@@ -20,8 +22,14 @@ class UnisonTest {
         for (row in rows) {
             val title = Live.track(row).title
             val tape = Live.Tape(row)
-            val got = fromUnison(Live.track(row), tape)
             val want = row["doc"]
+            // The submitter's page, id and picture and the song's page are
+            // links for the credits; a tape recorded before the desktop kept
+            // them has none, and that is not a disagreement about the lyrics.
+            val got = fromUnison(Live.track(row), tape)?.let { d ->
+                val had = (want as? JsonObject)?.keys.orEmpty()
+                JsonObject(d.filterKeys { it !in LINK_KEYS || it in had })
+            }
 
             if (tape.missed.isNotEmpty()) {
                 faults.add("$title: asked ${tape.missed.size} URL(s) the desktop did not, " +

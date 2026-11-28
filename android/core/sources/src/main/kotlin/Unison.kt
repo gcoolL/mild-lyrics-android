@@ -22,6 +22,9 @@ import java.net.URLEncoder
 
 const val UNISON_BASE = "https://unison.boidu.dev"
 
+/** Unison's site, where its people and songs have pages -- the desktop's `UNISON_SITE`. */
+const val UNISON_SITE = "https://unison.betterlyrics.org"
+
 private const val WS = " \\t\\n\\u000b\\u000c\\r\\u00a0\\u2000-\\u200a\\u3000"
 
 private val FEAT_BRACKET = Regex(
@@ -106,9 +109,22 @@ private fun submitter(rec: JsonObject): String {
  */
 internal fun unisonDoc(rec: JsonObject): JsonObject? {
     val doc = written(rec.textOf("lyrics"), rec.textOf("format")) ?: return null
+    val out = doc.toMutableMap()
+    // The desktop's `_people_of`: the submitter's name, their page, their
+    // picture, and the song's own page for Unison's credit line to point at.
     val name = submitter(rec)
-    return if (name.isEmpty()) doc
-           else JsonObject(doc + ("_maker" to JsonPrimitive(name)))
+    if (name.isNotEmpty()) {
+        out["_maker"] = JsonPrimitive(name)
+        out["_maker_url"] = JsonPrimitive("$UNISON_SITE/u/${java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")}")
+        (rec["submitter"] as? JsonObject)?.let { who ->
+            who.textOf("keyId").trim().takeIf { it.isNotEmpty() }?.let { out["_maker_id"] = JsonPrimitive("unison:$it") }
+            who.textOf("avatarUrl").trim().takeIf { it.isNotEmpty() }?.let { out["_maker_avatar"] = JsonPrimitive(it) }
+        }
+    }
+    rec.textOf("videoId").trim().takeIf { it.isNotEmpty() }?.let {
+        out["_unison_song"] = JsonPrimitive("$UNISON_SITE/song/${java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")}")
+    }
+    return JsonObject(out)
 }
 
 fun fromUnison(meta: Track, http: Http, rule: Roster = OpenRoster): JsonObject? {

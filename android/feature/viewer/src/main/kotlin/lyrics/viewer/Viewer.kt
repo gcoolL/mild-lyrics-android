@@ -61,6 +61,8 @@ fun Viewer(
     offsetNote: String = "",
     /** Each credited person's round picture, by name, for beside their credit. */
     creditFaces: List<Pair<String, Bitmap>> = emptyList(),
+    /** Each credit's links as (text, page), by credit. */
+    creditLinks: List<List<Pair<String, String>>> = emptyList(),
     /** Review marks are on: draw with the review renderer where one is set. */
     reviewing: Boolean = false,
     /** The record's animated cover, where there is one and it is wanted. */
@@ -106,7 +108,7 @@ fun Viewer(
                                      modifier = Modifier.fillMaxSize(),
                                      credits = credits, trackId = trackId,
                                      onSeek = onSeek, onToggle = onToggle,
-                                     onLongPress = onLongPress, creditFaces = creditFaces,
+                                     onLongPress = onLongPress, creditFaces = creditFaces, creditLinks = creditLinks,
                                      renderer = drawAs)
                 }
                 if (set.artSide != "left") panel()
@@ -125,7 +127,7 @@ fun Viewer(
                                  modifier = Modifier.fillMaxSize(),
                                  credits = credits, trackId = trackId,
                                  onSeek = onSeek, onToggle = onToggle,
-                                 onLongPress = onLongPress, creditFaces = creditFaces,
+                                 onLongPress = onLongPress, creditFaces = creditFaces, creditLinks = creditLinks,
                                      renderer = drawAs)
             }
         }

@@ -275,6 +275,68 @@ fun creditRows(credits: List<String>, face: Face, width: Float, indent: (String)
 }
 
 /**
+ * Where each link lands in one credit row -- the desktop's `_link_cuts`:
+ * (text, page, where) for each of [links] found in [row] as a whole word. A
+ * name linked twice takes its next appearance each time. A link wrapped
+ * across two rows is in neither and stays plain.
+ */
+fun linkCuts(row: String, links: List<Pair<String, String>>): List<Triple<String, String, Int>> {
+    val out = ArrayList<Triple<String, String, Int>>()
+    val after = HashMap<String, Int>()
+    for ((text, url) in links) {
+        if (text.isEmpty() || url.isEmpty()) continue
+        val cut = wholeFind(row, text, after[text] ?: 0)
+        if (cut < 0) continue
+        after[text] = cut + text.length
+        out.add(Triple(text, url, cut))
+    }
+    return out
+}
+
+/** [text] in [row] from [from] on, not inside a longer word: "Gary" is not in "Garyson". */
+fun wholeFind(row: String, text: String, from: Int = 0): Int {
+    var at = row.indexOf(text, from)
+    while (at >= 0) {
+        val before = row.getOrNull(at - 1)
+        val next = row.getOrNull(at + text.length)
+        if ((before == null || !before.isLetterOrDigit()) && (next == null || !next.isLetterOrDigit())) return at
+        at = row.indexOf(text, at + 1)
+    }
+    return -1
+}
+
+private val linkPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+/**
+ * The links on one credit row, over the plain text already drawn there, as
+ * `_credit_ink` draws them: underlined and a little brighter. Each one's box
+ * -- the ink and a little, on the screen -- goes into [hot] for a tap to find.
+ * [alpha] is the row's own, 0..255.
+ */
+fun drawCreditLinks(c: android.graphics.Canvas, row: String, part: Int, x: Float, baseline: Float,
+                    face: Face, alpha: Int, links: List<List<Pair<String, String>>>,
+                    hot: MutableList<Pair<android.graphics.RectF, String>>?) {
+    val mine = links.getOrNull(part) ?: return
+    if (mine.isEmpty()) return
+    linkPaint.set(face.paint)
+    linkPaint.shader = null
+    linkPaint.isUnderlineText = true
+    linkPaint.color = ((alpha + 45).coerceIn(0, 255) shl 24) or 0x00EAEAEA
+    @Suppress("DEPRECATION") val m = c.matrix
+    val fmx = face.paint.fontMetrics
+    for ((text, url, cut) in linkCuts(row, mine)) {
+        val lx = x + face.advance(row.substring(0, cut))
+        val lw = face.advance(text)
+        c.drawText(text, lx, baseline, linkPaint)
+        if (hot != null) {
+            val box = android.graphics.RectF(lx - 3f, baseline + fmx.ascent, lx + lw + 3f, baseline + fmx.descent)
+            m.mapRect(box)
+            hot.add(box to url)
+        }
+    }
+}
+
+/**
  * The room left after a credited name for their picture -- the desktop's
  * `FACE_GAP`. Spaces that are not ' ', so a wrap never parts a name from it.
  */

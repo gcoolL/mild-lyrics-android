@@ -88,4 +88,14 @@ class TtmlTest {
         val s = e?.toString() ?: "absent"
         return if (s.length > 90) s.take(90) + "..." else s
     }
+
+    @Test
+    fun amllMakerLinksToTheirGithub() {
+        val xml = """<tt xmlns="http://www.w3.org/ns/ttml" xmlns:amll="http://www.example.com/ns/amll"><head><metadata>""" +
+            """<amll:meta key="ttmlAuthorGithub" value="123"/><amll:meta key="ttmlAuthorGithubLogin" value="some-one"/>""" +
+            """</metadata></head><body><div><p begin="0.0" end="1.0">Hello</p></div></body></tt>"""
+        val doc = parseTtml(xml)!!
+        kotlin.test.assertEquals("some-one", (doc["_maker"] as kotlinx.serialization.json.JsonPrimitive).content)
+        kotlin.test.assertEquals("https://github.com/some-one", (doc["_maker_url"] as kotlinx.serialization.json.JsonPrimitive).content)
+    }
 }

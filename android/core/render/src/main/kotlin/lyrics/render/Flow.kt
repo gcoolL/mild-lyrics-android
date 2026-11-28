@@ -923,6 +923,7 @@ open class Flow(protected val v: View) : Renderer() {
                 else -> x0
             }
             c.drawText(row, x, ry, paint)
+            drawCreditLinks(c, row, part, x, ry, cfm, if (part == 0) 120 else 88, v.creditLinks, v.creditHot)
             drawCreditFaces(c, row, x, ry, cfm, v.creditFaces)
             ry += cfm.height() * 1.4f
         }

@@ -1004,6 +1004,7 @@ private fun Screen() {
         val drawAs = if (set.reviewMarks && set.reviewRenderer != "keep") set.reviewRenderer else null
         val calmNow = remember(context) { reducedMotion(context) }
         val creditFaces = rememberCreditFaces(held?.body, set.creditFaces)
+        val creditBlock = remember(held?.body, held?.from, set.creditFaces) { creditRows(held?.body, held?.from ?: "", set.creditFaces) }
         val motion = rememberMotionCover(set.motionArt && Power.kept(set.batteryMotionArt), reading?.meta?.artist ?: "", reading?.meta?.album ?: "",
                                          reading?.meta?.title ?: "")
         Shell(
@@ -1056,7 +1057,7 @@ private fun Screen() {
                     else Box(Modifier.fillMaxSize()) {
                     LyricColumn(game?.let { g -> remember(rows, g) { g.masked(rows) } } ?: rows, shownAt(), set, art.palette,
                         modifier = Modifier.fillMaxSize(),
-                        credits = remember(held?.body, held?.from, set.creditFaces) { creditRows(held?.body, held?.from ?: "", set.creditFaces) }, trackId = held?.tid ?: "",
+                        credits = creditBlock.rows, creditLinks = creditBlock.links, trackId = held?.tid ?: "",
                         // The clock only moves where the player took the command: a
                         // session that ignores a seek would leave the words somewhere the
                         // song is not.
@@ -1382,44 +1383,64 @@ private fun withSpotify(local: Reading?, remote: SpotifyWeb.Playback?): Reading?
 
 
 /**
+ * The credit block's rows, and the stretches of each that are links as
+ * (text, page) -- the desktop's `credit_rows` and its `credit_links`.
+ */
+data class CreditBlock(val rows: List<String> = emptyList(),
+                       val links: List<List<Pair<String, String>>> = emptyList())
+
+/**
  * The block that sits under the last line: who wrote the song, where this copy
  * came from, and who timed it -- in that order, as `credit_rows` has it.
  */
 private fun creditRows(body: kotlinx.serialization.json.JsonObject?,
-                       from: String, faces: Boolean = false): List<String> {
-    if (body == null) return emptyList()
+                       from: String, faces: Boolean = false): CreditBlock {
+    if (body == null) return CreditBlock()
     val out = mutableListOf<String>()
+    val links = mutableListOf<List<Pair<String, String>>>()
+    fun row(text: String, hot: List<Pair<String, String>> = emptyList()) { out.add(text); links.add(hot) }
     val doc = lyrics.document.payload(body)
+    fun mark(k: String) = (doc[k] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
+    val gap = if (faces) lyrics.render.FACE_GAP else ""
     val writers = (doc["SongWriters"] as? kotlinx.serialization.json.JsonArray)
         .orEmpty().mapNotNull {
             (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
         }.filter { it.isNotEmpty() }
-    if (writers.isNotEmpty()) out.add(writers.joinToString(", "))
-    // Unison asks to be named in full rather than by label; the desktop
-    // honours that in `credit_rows` and so does this.
-    val src = (doc["_source"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: ""
-    if (src == "unison") out.add(UNISON_CREDIT)
-    else if (from.isNotEmpty()) {
-        out.add(from)
-        val via = (doc["_via"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: ""
-        if (via.startsWith("Unison")) out.add(UNISON_CREDIT)
+    if (writers.isNotEmpty()) row(writers.joinToString(", "))
+    // Unison asks to be named in full rather than by label, its line pointing
+    // at the song's page there; the desktop honours that in `credit_rows`
+    // and so does this. The submitter goes on Unison's own row.
+    val unison = UNISON_CREDIT to mark("_unison_song").ifEmpty { lyrics.sources.UNISON_SITE }
+    var uni = mark("_source") == "unison" || from == "Unison"
+    if (uni) {
+        val by = credited(doc).first.firstOrNull()
+        if (by != null && by.url.isNotEmpty())
+            row(UNISON_CREDIT + UNISON_BY + by.name + (if (by.avatar.isNotEmpty()) gap else ""),
+                listOf(unison, by.name to by.url))
+        else { uni = false; row(UNISON_CREDIT, listOf(unison)) }
+    } else if (from.isNotEmpty()) {
+        row(from, if (from == "amll-ttml-db") listOf(from to AMLL_DB) else emptyList())
+        if (mark("_via").startsWith("Unison")) row(UNISON_CREDIT, listOf(unison))
     }
-    madeBy(doc, if (faces) lyrics.render.FACE_GAP else "")?.let { out.add(it) }
-    return out
+    madeBy(if (uni) kotlinx.serialization.json.JsonObject(doc - "_maker") else doc, gap)?.let { (text, hot) -> row(text, hot) }
+    return CreditBlock(out, links)
 }
 
 /** Unison asks for this line, and it is theirs to ask for. */
-private const val UNISON_CREDIT = "Lyrics from Unison (https://unison.boidu.dev)"
+private const val UNISON_CREDIT = "Lyrics from Unison"
+private const val UNISON_BY = " \u2022 submitted by "
+private const val AMLL_DB = "https://github.com/amll-dev/amll-ttml-db"
 
 /**
- * Who timed this copy of the song, as one line.
+ * Who timed this copy of the song, as one line, and the names on it that
+ * have a page.
  *
- * Ported from `made_by`. A sync can name a maker, an uploader, or both, and
- * where only the uploader is known they are credited AS the maker -- with
+ * Ported from `made_by_linked`. A sync can name a maker, an uploader, or both,
+ * and where only the uploader is known they are credited AS the maker -- with
  * nobody else named they are who made it, and "uploaded by" credits them for
  * less than they did.
  */
-private fun madeBy(doc: kotlinx.serialization.json.JsonObject, gap: String = ""): String? {
+private fun madeBy(doc: kotlinx.serialization.json.JsonObject, gap: String = ""): Pair<String, List<Pair<String, String>>>? {
     val (makers, uploaders) = credited(doc)
     // Room for a face after every name that has one, as `made_by_linked` keeps it.
     fun names(ps: List<Credited>) = ps.joinToString(", ") { it.name + (if (it.avatar.isNotEmpty()) gap else "") }
@@ -1427,10 +1448,11 @@ private fun madeBy(doc: kotlinx.serialization.json.JsonObject, gap: String = "")
     if (makers.isNotEmpty()) bits.add("Made by " + names(makers))
     if (uploaders.isNotEmpty())
         bits.add((if (makers.isEmpty()) "Made by " else "Uploaded by ") + names(uploaders))
+    val links = (makers + uploaders).filter { it.url.isNotEmpty() }.map { it.name to it.url }
     val words = (doc["_words_by"] as? kotlinx.serialization.json.JsonPrimitive)
         ?.content?.trim().orEmpty()
     if (words.isNotEmpty()) bits.add(words)
-    return bits.takeIf { it.isNotEmpty() }?.joinToString(" \u00b7 ")
+    return bits.takeIf { it.isNotEmpty() }?.let { it.joinToString(" \u00b7 ") to links }
 }
 
 private fun clock(sec: Double): String {

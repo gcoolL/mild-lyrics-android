@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The desktop home rail's background, QColor(16, 16, 21). -->
+    <color name="ic_launcher_bg">#101015</color>
+</resources>

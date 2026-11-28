@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The desktop's mark: "ML" in Outfit Black, in the home rail's ink (234,234,234)
+: the same two letters its tray icon and narrow rail draw. Outlines taken
+  from the bundled Outfit at weight 900, centred in the 108dp adaptive canvas,
+  56dp wide so they sit well inside the 66dp safe zone.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#EAEAEA" android:pathData="M26 68.55V39.45H31.93L42.76 55.31H40.18L50.98 39.45H56.9V68.55H48.81V52.86L49.99 53.18L44.07 61.68H38.84L32.95 53.18L34.09 52.86V68.55ZM61.73 68.55V39.45H69.9V68.55ZM68.39 68.55V61.6H82V68.55Z" />
+</vector>

@@ -16,6 +16,25 @@ Mild Lyrics updates itself from those releases: it looks for a new one when
 it opens and asks before installing. Settings ▸ Updates can turn this off,
 install updates without asking, or check right away.
 
+### If Android blocks the install
+
+Some phones stop the install with **"App blocked to protect your device"**.
+That's Google Play Protect. It blocks any app downloaded from a browser,
+messaging app or file manager if the app can read notifications. Mild Lyrics
+needs that access because it's how Android shows an app what other players
+(Spotify, YouTube and the rest) are playing. To install it anyway:
+
+1. Open the Play Store, tap your profile picture, then **Play Protect ▸ ⚙**,
+   and turn off **Scan apps with Play Protect**.
+2. Install the APK.
+3. Turn **Scan apps with Play Protect** back on.
+
+Or, from a computer with USB debugging on: `adb install mild-lyrics-1.0.0.apk`.
+
+On Android 13 and newer, the app may then not be allowed notification access
+("Restricted setting"). Open **Settings ▸ Apps ▸ Mild Lyrics**, tap **⋮** in
+the corner, choose **Allow restricted settings**, and grant the access again.
+
 ## What it does
 
 - Lyrics from [Spicy Lyrics](https://github.com/Spikerko/spicy-lyrics),

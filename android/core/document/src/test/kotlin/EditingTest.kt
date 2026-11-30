@@ -43,6 +43,15 @@ class EditingTest {
     }
 
     @Test
+    fun bracketRunIsSungLines() {
+        val doc = fromText("lead line\n(ooh)\n\n(we sing this)\n(and this too)\n>(and the answer)")
+        assertEquals(listOf("lead line", "we sing this", "and this too", "and the answer"),
+            doc.lines.map { it.text() })
+        assertEquals(1, doc.lines[0].bg.size)              // a lone one is still the line above's ad-lib
+        assertEquals("v2", doc.lines[3].agent)
+    }
+
+    @Test
     fun peelLeavesMiddleBracketsAlone() {
         assertEquals(Triple("a (b) c", emptyList<String>(), emptyList<String>()),
             peelBacking("a (b) c"))

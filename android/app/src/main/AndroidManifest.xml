@@ -87,13 +87,6 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="raspy-snowflake-c23c.gcoolltm.workers.dev" android:path="/l" />
             </intent-filter>
-            <!-- Where Spotify's login page sends the reader back to. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="mildlyrics" android:host="spotify-callback" />
-            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

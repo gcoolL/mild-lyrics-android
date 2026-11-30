@@ -169,7 +169,36 @@ fun albumsOf(tracks: List<Track>): List<Album> =
               ts.maxOf { it.year }, sorted)
     }.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
 
-/** Artists out of a track list, each with their tracks. */
-fun artistsOf(tracks: List<Track>): List<Pair<String, List<Track>>> =
-    tracks.groupBy { it.artist.ifBlank { "Unknown artist" } }.toList()
+private val ARTIST_SPLIT = Regex("\\s*(?:,|&| feat\\.? | ft\\.? | x | with )\\s*", RegexOption.IGNORE_CASE)
+
+/**
+ * The artists a credit names, the lead first: "A feat. B", "A, B", "A & B",
+ * "A x B" and "A with B" are each A and B. Never empty: a blank credit is
+ * "Unknown artist".
+ */
+fun artistNames(credit: String): List<String> =
+    credit.split(ARTIST_SPLIT).map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase() }
+        .ifEmpty { listOf("Unknown artist") }
+
+/** The songs of [tracks] that credit [name], lead or featured. */
+fun songsBy(tracks: List<Track>, name: String): List<Track> {
+    val n = name.trim().lowercase()
+    return tracks.filter { t -> artistNames(t.artist).any { it.lowercase() == n } }
+}
+
+/**
+ * Artists out of a track list, each with their tracks: a song counts under
+ * every artist its credit names, so "A feat. B" is A's and B's. Names are
+ * matched whatever their case, and shown as most of the songs spell them.
+ */
+fun artistsOf(tracks: List<Track>): List<Pair<String, List<Track>>> {
+    val songs = LinkedHashMap<String, MutableList<Track>>()
+    val spelt = HashMap<String, MutableMap<String, Int>>()
+    for (t in tracks) for (a in artistNames(t.artist)) {
+        val k = a.lowercase()
+        songs.getOrPut(k) { mutableListOf() }.add(t)
+        spelt.getOrPut(k) { HashMap() }.merge(a, 1, Int::plus)
+    }
+    return songs.map { (k, ts) -> spelt.getValue(k).maxByOrNull { it.value }!!.key to ts as List<Track> }
         .sortedBy { it.first.lowercase() }
+}

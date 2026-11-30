@@ -247,16 +247,6 @@ class MainActivity : ComponentActivity() {
             ListenAlong.offered = link.toString()
             return
         }
-        // Back from Spotify's login page.
-        intent?.data?.takeIf { it.scheme == "mildlyrics" && it.host == "spotify-callback" }?.let { back ->
-            setIntent(android.content.Intent())
-            val ctx = this
-            kotlinx.coroutines.MainScope().launch {
-                val said = SpotifyLogin.finish(ctx, back)
-                android.widget.Toast.makeText(ctx, said, android.widget.Toast.LENGTH_LONG).show()
-            }
-            return
-        }
         val uri: android.net.Uri = when (intent?.action) {
             android.content.Intent.ACTION_SEND ->
                 @Suppress("DEPRECATION") intent.getParcelableExtra(android.content.Intent.EXTRA_STREAM)
@@ -354,26 +344,7 @@ private fun Screen() {
     // Two rates, as on the desktop: the player is asked a few times a second,
     // and the clock -- which carries the song forward between those answers --
     // is read every frame.
-    // The Spotify account's own playback, where the reader logged in: asked
-    // every few seconds, off the main thread. It does two things. With no
-    // player on this phone saying anything -- Spotify on a PC or a speaker --
-    // it IS the reading. With one, and the same song, it lends that reading
-    // Spotify's real track id, which is what Spicy Lyrics is asked by.
-    var remote by remember { mutableStateOf<SpotifyWeb.Playback?>(null) }
     val seen = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    // Only while the app is on screen: off it, the reading is read by nothing
-    // (the frame loop below pauses too), and a network call every few
-    // seconds kept the radio awake all the time the app sat in the background.
-    LaunchedEffect(seen) { seen.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-        while (true) {
-            val web = lyrics.spotify
-            remote = if (web?.configured == true)
-                withContext(Dispatchers.IO) { runCatching { web.playback() }.getOrNull() }
-            else null
-            delay(if (remote?.playing == true) 5_000L else 10_000L)
-        }
-    } }
-
     val queue = remember { Queue(context) }
     // An upload playing here goes on its video's clock too (YtTime), as on the desktop.
     remember(queue) { YtTime.ownUri = { queue.playing?.uri }; 0 }
@@ -390,9 +361,9 @@ private fun Screen() {
                 lastAsk = nowMs
                 allowed = nowPlaying.allowed()
                 if (allowed) {
-                    val here = Recognise.orAround(withSpotify(nowPlaying.read()?.let { r ->
+                    val here = Recognise.orAround(nowPlaying.read()?.let { r ->
                         // This app's own player is asked directly, not through its session.
-                        if (r.who == context.packageName) queue.live(r) else r }, remote))
+                        if (r.who == context.packageName) queue.live(r) else r })
                     // A paired device that plays (Mild Connect) is followed, unless a
                     // player on this phone is playing something else right now.
                     val got = connect.reading()?.takeIf { here == null || here.status != "Playing" } ?: here
@@ -464,7 +435,7 @@ private fun Screen() {
 
     var onboarded by remember { mutableStateOf(set.onboarded) }
     val kinds = remember { Kinds(context) }
-    val likes = remember { Likes(context) }
+    val likes = remember { Likes.get(context) }
     val nav = remember { Nav() }
     val np = remember { NpState() }
     var editing by remember { mutableStateOf(false) }
@@ -527,9 +498,7 @@ private fun Screen() {
     lyrics.localOn = { true }
     lyrics.graftOn = { set.neGraft }
     lyrics.spotify = remember {
-        SpotifyWeb({ set.spotifyRefresh }, { set.spotifyClient }, { set.spotifySecret },
-            onRotate = { set.spotifyRefresh = it }, spDc = { set.spotifyDc },
-            webToken = { SpotifySession.token(context) })
+        SpotifyWeb(spDc = { set.spotifyDc }, webToken = { SpotifySession.token(context) })
     }
     lyrics.uncensorOn = { set.uncensor }
     lyrics.wanted = { tid -> reading?.tid == null || reading?.tid == tid || tid in lyrics.ahead }
@@ -604,14 +573,14 @@ private fun Screen() {
     // or while reviewing with that asked for), then the lone ones made lines.
     val written = !set.adlibsReorder || (set.reviewAdlibsWritten && set.reviewMarks)
     val lone = set.loneAdlibs
-    val baseRows = remember(body, written, lone) {
-        if (body == null) emptyList()
+    val (baseRows, drawFault) = remember(body, written, lone) {
+        if (body == null) emptyList<Row>() to null
         else runCatching {
             var rows = timeline(body)
             if (written) rows = asWritten(rows)
             if (lone) rows = loneAdlibs(rows)
-            rows
-        }.getOrDefault(emptyList())
+            rows to null
+        }.getOrElse { emptyList<Row>() to (it.message ?: it.javaClass.simpleName) }
     }
     // A romanisation from Genius, where asked for and where the song needs one.
     val romaji = remember { GeniusRomaji(context) }
@@ -649,6 +618,12 @@ private fun Screen() {
         reading == null ->
             "Start something in any player and the words follow it."
         looking || got == null -> "Asking ${lyrics.order.size} sources."
+        // A document came, but nothing in it could be drawn: saying "asked 0
+        // sources" here (a kept answer has no walk to count) sent the hunt
+        // the wrong way.
+        got.doc != null && rows.isEmpty() ->
+            "${got.from.ifEmpty { "The source" }} sent lyrics, but they could not be read." +
+                (drawFault?.let { " ($it)" } ?: "")
         got.doc == null || rows.isEmpty() -> got.faults.entries.sortedBy { it.key != "spicy" }.firstOrNull()
             ?.let { "${it.key}: ${it.value}" }
             ?: got.tried.size.let { n -> if (n == 1) "${got.tried[0].source.label} has nothing for this one." +
@@ -1361,25 +1336,6 @@ private fun sourcesFrom(set: Settings): List<lyrics.sources.Source> {
     return out
 }
 
-/**
- * The phone's reading, joined with the Spotify account's playback: the
- * account's track id where both are the same song, the account's playback
- * alone where the phone has nothing playing.
- */
-private fun withSpotify(local: Reading?, remote: SpotifyWeb.Playback?): Reading? {
-    if (remote == null || remote.id.isEmpty()) return local
-    if (local != null && local.status == "Playing") {
-        val same = lyrics.sources.sameSong(remote.title, local.meta.title)
-        return if (same && local.tid != remote.id) local.copy(tid = remote.id) else local
-    }
-    if (!remote.playing && local != null) return local
-    return Reading(
-        tid = remote.id, status = if (remote.playing) "Playing" else "Paused",
-        pos = remote.pos, at = remote.at, who = "Spotify (account)",
-        meta = Meta(title = remote.title, artist = remote.artist, album = remote.album,
-                    art = remote.art, length = remote.length),
-    )
-}
 
 
 /**

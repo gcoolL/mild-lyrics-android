@@ -28,8 +28,11 @@ class SessionTest {
         }
         /** A real player's pause lands a moment after it is asked for; this one, after [pauseLag] ms. */
         @Volatile var pauseLag = 0L
+        /** A stalled player: the pause never lands. */
+        @Volatile var stuck = false
         override fun pause() {
             did += "pause"
+            if (stuck) return
             if (pauseLag == 0L) playing = false
             else Thread { Thread.sleep(pauseLag); playing = false }.start()
         }
@@ -165,6 +168,65 @@ class SessionTest {
             feed.interrupt()
         } finally {
             feed.interrupt(); a.close(); b.close()
+        }
+    }
+
+    @Test fun shortPauseIsNotIdle() {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val pa = Player("A"); val pb = Player("B")
+        val ka = Mem("aaaa000000000031", "PC A"); val kb = Mem("bbbb000000000032", "Phone B")
+        val a = Session(ka, pa, http, "pc", broadcasts = { emptyList() }, port = 45331,
+            hints = listOf(InetSocketAddress(lo, 45332)))
+        val b = Session(kb, pb, http, "phone", broadcasts = { emptyList() }, port = 45332,
+            hints = listOf(InetSocketAddress(lo, 45331)))
+        assertTrue(b.useCode(a.newKey()))
+        val feed = Thread { while (!Thread.currentThread().isInterrupted) { a.update(pa.now()); b.update(pb.now()); runCatching { Thread.sleep(50) } } }
+        feed.isDaemon = true
+        try {
+            waitFor("linked") { a.deviceList().any { it.online && !it.here } && b.deviceList().any { it.online && !it.here } }
+            pb.row = Row("On The Phone", "Else", length = 180.0); pb.playing = true; pb.pos = 28.0
+            pb.stuck = true
+            feed.start()
+            waitFor("A hears B") { a.playing()?.title == "On The Phone" }
+            // A starts its own song: A plays; B stands down, but its stalled player still says it plays.
+            pa.row = Row("On The PC", "Someone", length = 200.0); pa.playing = true; pa.pos = 10.0
+            waitFor("B follows A") { b.playing()?.title == "On The PC" }
+            assertTrue(pb.playing && "pause" in pb.did)
+            Thread.sleep(4500)                       // past IDLE_TAKE since A became the playing device
+            // A skips: paused a moment while the next song loads. B must not take the playing back.
+            pa.playing = false
+            Thread.sleep(1200)
+            pa.playing = true
+            Thread.sleep(1200)
+            assertEquals(ka.me, a.active)
+            assertEquals(ka.me, b.active)
+        } finally {
+            feed.interrupt(); a.close(); b.close()
+        }
+    }
+
+    @Test fun forgetsOnlyADeviceNotSeen() {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val ka = Mem("aaaa000000000021", "PC A"); val kb = Mem("bbbb000000000022", "Phone B")
+        val a = Session(ka, Player("A"), http, "pc", broadcasts = { emptyList() }, port = 45321,
+            hints = listOf(InetSocketAddress(lo, 45322)))
+        val b = Session(kb, Player("B"), http, "phone", broadcasts = { emptyList() }, port = 45322,
+            hints = listOf(InetSocketAddress(lo, 45321)))
+        try {
+            assertTrue(b.useCode(a.newKey()))
+            waitFor("linked") { a.deviceList().any { it.online && !it.here } }
+            // The same phone, before a reinstall gave it a new id.
+            ka.known = ka.known + ("cccc000000000023" to ("Phone B" to "phone"))
+            assertEquals(3, a.deviceList().size)
+            a.forgetDevice("cccc000000000023")
+            a.forgetDevice(kb.me)          // seen: stays
+            a.forgetDevice(ka.me)          // this device: stays
+            waitFor("old one gone") { "cccc000000000023" !in ka.known }
+            assertEquals(listOf(ka.me, kb.me), a.deviceList().map { it.d })
+        } finally {
+            a.close(); b.close()
         }
     }
 

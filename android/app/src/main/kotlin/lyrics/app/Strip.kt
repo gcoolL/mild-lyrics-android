@@ -380,7 +380,13 @@ object Strip {
         val cue = if (captions) cues.orEmpty().lastOrNull { it.start <= vpos }?.takeIf { vpos < it.end + 0.3 } else null
         // Nothing to show takes no room at all: an empty strip was still a box over the video's controls.
         val showing = cue != null || (!captions && leads.isNotEmpty() && sounding) || menu
-        LaunchedEffect(showing) { w.showing = showing; w.syncTouch() }
+        LaunchedEffect(showing) {
+            w.showing = showing; w.syncTouch()
+            // Nothing to show is no window at all: an empty one still counted as drawing over other apps,
+            // and some phones put up "Mild Lyrics is displaying over other apps" the whole time for it.
+            val vis = if (showing) android.view.View.VISIBLE else android.view.View.INVISIBLE
+            w.v?.visibility = vis; w.tv?.visibility = vis
+        }
         val said = "${v?.pkg}|${v?.vid}|captions=$captions|cues=${cues?.size}|follows=${reading?.who}|leads=${leads.size}|pin=${f.nowPlaying.pinned}"
         LaunchedEffect(said) { Log.i(TAG, said) }
         Box(Modifier.fillMaxSize().then(if (menu) Modifier.pointerInput(Unit) {
@@ -547,12 +553,14 @@ object Strip {
                     else -> Brush.horizontalGradient(0f to lit, (filled - feather) / cw to lit,
                                                      (filled + feather) / cw to dim, 1f to dim, startX = 0f, endX = cw)
                 }
-                // Each row drawn with its own fill.
+                // Each row drawn with its own fill. The alpha is given outright: the rows share the
+                // layout's paint, and a gradient brush without one keeps the alpha the last solid
+                // row left on it -- the dim row below greyed the whole sweep of the row above.
                 val top = if (n == 0) -ch else layout.getLineTop(n)
                 val bottom = if (n == last) ch * 2 else layout.getLineBottom(n)
                 drawContext.canvas.save()
                 drawContext.canvas.clipRect(-cw, top, cw * 2, bottom)
-                drawText(layout, brush = brush)
+                drawText(layout, brush = brush, alpha = 1f)
                 drawContext.canvas.restore()
             }
         }

@@ -29,3 +29,9 @@
 # The Cast framework finds its options provider by the class name in the
 # manifest's meta-data, which R8 does not read.
 -keep class lyrics.player.CastOptionsProvider { <init>(); *; }
+
+# kuromoji finds its dictionary next to its own classes (a resource path
+# relative to the Tokenizer's package). Renamed, it looks in a package that
+# holds nothing, every Japanese line throws, and the song shows no lyrics.
+-keep class com.atilika.kuromoji.** { *; }
+-keeppackagenames com.atilika.kuromoji.**

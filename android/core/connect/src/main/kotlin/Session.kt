@@ -191,7 +191,7 @@ class Session(
     @Volatile private var now = Now(null)
     private var wasPlaying = false
     private var activeSeen = ""
-    private var activeAt = 0.0
+    private var idleAt = -1.0          // mono since the device that plays has said it is paused, or -1
     private var sent: JsonObject? = null
     private var sentAt = -1e9
     private var lkSent = ""
@@ -246,6 +246,18 @@ class Session(
             start()
             hands.toast("Joined the devices $who was paired with")
         }.start()
+    }
+
+    /**
+     * Drop a paired device that is not seen right now from the list (a phone
+     * reinstalled under a new id leaves its old one behind). One that is still
+     * around comes back the next time it is heard.
+     */
+    fun forgetDevice(d: String) = loop.execute {
+        if (d == keep.me || (devices[d]?.get("via") as? String).orEmpty().isNotEmpty()) return@execute
+        keep.known = keep.known - d
+        devices.remove(d)
+        changed()
     }
 
     fun forget() {
@@ -524,7 +536,9 @@ class Session(
             changed()
         }
         val playingHere = n.row != null && n.playing
-        if (active != activeSeen) { activeSeen = active; activeAt = mono() }
+        if (active != activeSeen) { activeSeen = active; idleAt = -1.0 }
+        if (active.isEmpty() || active == keep.me || state?.bool("playing") == true) idleAt = -1.0
+        else if (idleAt < 0) idleAt = mono()
         if (playingHere && active != keep.me && !detached && (!wasPlaying || otherIdle())) claim()
         wasPlaying = playingHere
         if (active != keep.me) return
@@ -590,7 +604,7 @@ class Session(
      */
     private fun otherIdle(): Boolean {
         if (active.isEmpty()) return true
-        return state?.bool("playing") != true && mono() - activeAt > IDLE_TAKE
+        return state?.bool("playing") != true && idleAt >= 0 && mono() - idleAt > IDLE_TAKE
     }
 
     private fun claim() {

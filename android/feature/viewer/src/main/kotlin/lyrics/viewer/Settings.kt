@@ -406,19 +406,10 @@ class Settings(context: Context) {
      */
     var geniusToken by text("genius_token", "")
 
-    /**
-     * A Spotify refresh token, the Client ID of the app that issued it, and
-     * that app's secret where it has one. Only for finding a song's Spotify id
-     * when another player is playing it, so Spicy Lyrics can answer for it.
-     * All three stay on the phone.
-     */
-    var spotifyRefresh by text("spotify_refresh", "")
     /** The web-player login's `sp_dc` cookie, from logging in on Spotify's own page. */
     var spotifyDc by text("spotify_dc", "")
     /** The web player's own access token, "token|expiry ms", kept like the desktop keeps its client's. */
     var spotifySession by text("spotify_session", "")
-    var spotifyClient by text("spotify_client", "")
-    var spotifySecret by text("spotify_secret", "")
 
     /**
      * Whether the built-in radio may go past the end of the library.

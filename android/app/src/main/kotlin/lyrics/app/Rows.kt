@@ -32,6 +32,8 @@ enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Lib
 sealed interface LibPage {
     data class Album(val id: Long) : LibPage
     data class Artist(val name: String) : LibPage
+    /** Every song on this phone by an artist, from their page's "See all". */
+    data class ArtistSongs(val name: String) : LibPage
     data class Shelf(val title: String, val kind: String, val ids: List<Long>) : LibPage
     data object Liked : LibPage
     data object Stats : LibPage
@@ -53,6 +55,8 @@ class Nav {
     /** Inside Settings: null, "sources" or "all". */
     var settingsPage by mutableStateOf<String?>(null)
     var libTab by mutableStateOf("Songs")
+    /** Each Library tab's sort, by tab name, for as long as the app is open. */
+    val libSort = mutableStateMapOf<String, String>()
     /** Plays a Spotify song, wherever it can be played; set by the screen that knows the players. */
     var playSpotify: (List<SpTrack>, Int) -> Unit = { _, _ -> }
 

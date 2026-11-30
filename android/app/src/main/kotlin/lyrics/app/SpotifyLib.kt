@@ -43,7 +43,7 @@ object SpotifyLib {
     private fun partner(ctx: Context) = partner ?: SpotifyPartner { SpotifySession.token(ctx.applicationContext) }.also { partner = it }
 
     /** Whether the hidden web player is logged in, so the account's own shelves can be asked. */
-    fun loggedIn(ctx: Context) = lyrics.viewer.Settings(ctx).let { it.spotifyDc.isNotBlank() || it.spotifyRefresh.isNotBlank() }
+    fun loggedIn(ctx: Context) = lyrics.viewer.Settings(ctx).let { it.spotifyDc.isNotBlank() }
 
     @Suppress("UNCHECKED_CAST")
     private fun <T> kept(key: String, ask: () -> T?): T? {
@@ -66,6 +66,7 @@ object SpotifyLib {
                 put("uri", uri); put("offset", 0); put("limit", limit); put("enableWatchFeedEntrypoint", false) })
         }
         if (data == null) Log.w("MildLyrics", "spotify $uri: ${p.lastFault}")
+        else Log.i("MildLyrics", "spotify $uri: answered")
         data?.let { d ->
             val albumArt = firstImage(d)
             val albumName = if (uri.startsWith("spotify:album:")) findName(d, "spotify:album:") else ""
@@ -92,6 +93,7 @@ object SpotifyLib {
             if (title.isNotBlank() && found.isNotEmpty()) sections.add(SpShelf(title, found.distinctBy { it.uri }))
             true
         }
+        Log.i("MildLyrics", "spotify home: ${sections.size} shelves")
         sections
     }
 

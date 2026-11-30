@@ -356,7 +356,7 @@ class Lyrics(context: Context) {
         val sig = spotify?.signature ?: return
         val was = spotifyLogin
         spotifyLogin = sig
-        if (was != null && was != sig) { spotify?.forget(); forget() }
+        if (was != null && was != sig) forget()
     }
 
     /** The Spotify search behind each track's lookup, for the "no lyrics" screen. */
@@ -481,9 +481,10 @@ class Lyrics(context: Context) {
                 // fault, so only the blend prefix is read here.
                 if (a.why.startsWith("blend:")) lyrics.sources.blendLabel(a.why.removePrefix("blend:"), a.doc)
                 else if (a.source == Source.SPICY) spicyLabel(a.doc)
+                else if (a.source == Source.APPLE) appleLabel(a.doc)
                 else a.source.label
             }
-            ?: (got.source?.let { if (it == Source.SPICY) spicyLabel(got.doc) else it.label } ?: "")
+            ?: (got.source?.let { when (it) { Source.SPICY -> spicyLabel(got.doc); Source.APPLE -> appleLabel(got.doc); else -> it.label } } ?: "")
                 .let { base ->
                     // A grafted answer says whose clock it is on.
                     val timing = (lyrics.document.payload(got.doc)["_timing"] as? kotlinx.serialization.json.JsonPrimitive)?.content
@@ -562,6 +563,16 @@ private fun spicyLabel(doc: kotlinx.serialization.json.JsonObject?): String {
     return if (was.isEmpty()) "Spicy Lyrics" else "Spicy Lyrics · $was"
 }
 
+/**
+ * Apple's sync says which mirror handed it over -- lrc.red or BiniLyrics,
+ * in `_door` -- as the desktop's `source_name` does: "Apple Music · lrc.red".
+ */
+private fun appleLabel(doc: kotlinx.serialization.json.JsonObject?): String {
+    val door = listOf(doc, lyrics.document.payload(doc)).firstNotNullOfOrNull {
+        (it?.get("_door") as? kotlinx.serialization.json.JsonPrimitive)?.content?.ifEmpty { null }
+    }
+    return if (door == null) Source.APPLE.label else "${Source.APPLE.label} · $door"
+}
 
 /** The songs a person wrote, most recorded first (MusicBrainz); kept for the session. */
 object Writers {

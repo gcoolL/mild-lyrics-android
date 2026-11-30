@@ -158,7 +158,11 @@ class SpotifyPartner(private val token: () -> String) {
             Net.client.newCall(req).execute().use { r ->
                 val text = r.body?.string().orEmpty()
                 val data = runCatching { Json.parseToJsonElement(text).jsonObject["data"] as? JsonObject }.getOrNull()
-                if (!r.isSuccessful || data == null) { lastFault = "Spotify refused $op (HTTP ${r.code})"; null }
+                if (!r.isSuccessful || data == null) {
+                    lastFault = "Spotify refused $op (HTTP ${r.code}): " + text.take(300).replace('\n', ' ')
+                    System.err.println("MildLyrics spotify $op: $lastFault")
+                    null
+                }
                 else { lastFault = ""; data }
             }
         }.getOrElse { lastFault = "could not reach Spotify (${it.message})"; null }

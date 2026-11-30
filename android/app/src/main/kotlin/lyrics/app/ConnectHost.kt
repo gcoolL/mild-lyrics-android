@@ -81,7 +81,8 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
         override fun seek(to: Double) = ui { queue.seekTo(to) }
         override fun volume(v: Double) = ui { queue.volume = v.toFloat() }
         override fun jump(i: Int) = ui { queue.skipTo(i) }
-        override fun pause() = ui { if (queue.isPlaying) queue.toggle() }
+        // Always: a stalled player (session "Playing", isPlaying false) skipped the pause and kept playing.
+        override fun pause() = ui { queue.setPlaying(false) }
         override fun toast(text: String) = ui { Toast.makeText(context, text, Toast.LENGTH_SHORT).show() }
         override fun playRows(rows: List<Row>, pos: Double, playing: Boolean) = ui {
             val tracks = rows.map { queue.trackForRow(it.title, it.artist, it.album, it.length, it.art, it.yt, it.url) }
@@ -263,7 +264,8 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
         }
         session.update(Now(
             row = row, key = reading!!.tid ?: songKey(t.title, t.artist),
-            playing = reading?.status == "Playing", pos = queue.position(), length = queue.duration(),
+            // Only a player that moves: one stalled under a "Playing" session claimed the playing back.
+            playing = reading?.status == "Playing" && queue.isPlaying, pos = queue.position(), length = queue.duration(),
             volume = queue.volume.toDouble(), upNext = next.map(::rowOf),
             queueKey = "${queue.version}:${next.size}:${next.firstOrNull()?.id}",
             lyricsKey = if (doc != null) "${held.tid}:${System.identityHashCode(doc)}" else "",

@@ -18,6 +18,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.onSizeChanged
@@ -563,7 +564,9 @@ fun MildDialog(title: String, confirm: String, onConfirm: () -> Unit, onDismiss:
 /** The app's text box: the search field's look, with its label inside until something is typed. */
 @Composable
 fun MildField(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier = Modifier,
-              onDone: (() -> Unit)? = null) {
+              onDone: (() -> Unit)? = null, autoFocus: Boolean = false) {
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    if (autoFocus) androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     Box(modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(11.dp)).background(Mild.t(0.08f))
         .border(1.dp, Mild.t(0.14f), RoundedCornerShape(11.dp)).padding(horizontal = 14.dp),
         contentAlignment = Alignment.CenterStart) {
@@ -574,7 +577,7 @@ fun MildField(value: String, onChange: (String) -> Unit, hint: String, modifier:
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
                 imeAction = if (onDone != null) androidx.compose.ui.text.input.ImeAction.Done else androidx.compose.ui.text.input.ImeAction.Default),
             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { onDone?.invoke() }),
-            modifier = Modifier.fillMaxWidth())
+            modifier = Modifier.fillMaxWidth().then(if (autoFocus) Modifier.focusRequester(focus) else Modifier))
     }
 }
 

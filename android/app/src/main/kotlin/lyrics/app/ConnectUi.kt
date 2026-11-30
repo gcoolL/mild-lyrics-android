@@ -84,6 +84,7 @@ fun DevicePicker(connect: ConnectHost, onSettings: () -> Unit, onClose: () -> Un
                         onClose()
                     }
                     else if (d.active) Glyph(Icons.speaker, 18.dp, Mild.GREEN)
+                    else if (!d.here && !d.online) Pill("Forget", false) { s.forgetDevice(d.d) }
                 }
             }
         }
@@ -93,10 +94,14 @@ fun DevicePicker(connect: ConnectHost, onSettings: () -> Unit, onClose: () -> Un
 /** "Follow", or "Following" in green while followed (a tap stops it). */
 @Composable
 private fun FollowButton(following: Boolean, onClick: () -> Unit) =
+    Pill(if (following) "Following" else "Follow", following, onClick)
+
+@Composable
+private fun Pill(text: String, green: Boolean, onClick: () -> Unit) =
     Box(Modifier.padding(start = 10.dp).heightIn(min = 32.dp).clip(RoundedCornerShape(16.dp))
-        .background(if (following) Mild.GREEN.copy(alpha = 0.16f) else Mild.t(0.10f))
+        .background(if (green) Mild.GREEN.copy(alpha = 0.16f) else Mild.t(0.10f))
         .clickable(onClick = onClick).padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-        Text(if (following) "Following" else "Follow", color = if (following) Mild.GREEN else Mild.t(0.9f),
+        Text(text, color = if (green) Mild.GREEN else Mild.t(0.9f),
              fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
     }
 

@@ -163,13 +163,18 @@ fun timeline(body: JsonObject?, split: String = "none"): List<Row> {
         (g?.get("Syllables") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             .mapNotNull { it.num("EndTime") }.maxOrNull()
 
+    // A reading that cannot be made costs the line its romanisation, never the
+    // line: a dictionary that failed to load once blanked every Japanese song.
+    fun romanOfSafe(g: JsonObject?) = runCatching { romanOf(g) }.getOrDefault(emptyList())
+    fun romanTextSafe(g: JsonObject?, i: JsonObject?) = runCatching { romanText(g, i) }.getOrDefault("")
+
     val out = mutableListOf<Row>()
     for ((group, item) in items.withIndex()) {
         val lead = item["Lead"] as? JsonObject
         val end = (lead ?: item).num("EndTime")
         var here = out.size
         out.add(Row(lineStart(item), end, lineText(item), sylsOf(lead),
-                    romanOf(lead), romanText(lead, item),
+                    romanOfSafe(lead), romanTextSafe(lead, item),
                     item.flag("OppositeAligned"), false, group, lastSung(lead)))
         val leadStarts = (lead?.get("Syllables") as? JsonArray).orEmpty()
             .filterIsInstance<JsonObject>().mapNotNull { it.num("StartTime") }
@@ -186,7 +191,7 @@ fun timeline(body: JsonObject?, split: String = "none"): List<Row> {
                 at = here
                 here += 1
             }
-            out.add(at, Row(gs, ge, text, sylsOf(g), romanOf(g), romanText(g, g),
+            out.add(at, Row(gs, ge, text, sylsOf(g), romanOfSafe(g), romanTextSafe(g, g),
                             item.flag("OppositeAligned"), true, group, lastSung(g),
                             writtenAhead = g.flag("WrittenAhead"), bgNth = nth))
         }

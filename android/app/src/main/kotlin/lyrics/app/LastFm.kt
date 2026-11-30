@@ -69,14 +69,19 @@ class LastFm private constructor(context: Context) {
         val c = (URL(if (post) API else "$API?$body").openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000; readTimeout = 20_000
             setRequestProperty("User-Agent", "Mild Lyrics")
-            if (post) { requestMethod = "POST"; doOutput = true; outputStream.use { it.write(body.toByteArray()) } }
+            if (post) { requestMethod = "POST"; doOutput = true }
         }
+        // Connecting happens on the first write or read, so both stay inside the try:
+        // with no network the DNS lookup throws here, and must not take the app down.
         val got = try {
+            if (post) c.outputStream.use { it.write(body.toByteArray()) }
             val code = c.responseCode
             val text = (if (code >= 400) c.errorStream else c.inputStream)?.use { it.readBytes().decodeToString() }.orEmpty()
             runCatching { Json.parseToJsonElement(text.ifEmpty { "{}" }).jsonObject }
                 .getOrElse { throw Failed(if (code >= 500) 0 else -code, "HTTP $code") }
-        } catch (e: java.io.IOException) { throw Failed(0, e.message ?: "no answer") } finally { c.disconnect() }
+        } catch (e: Failed) { throw e
+        } catch (e: Exception) { throw Failed(0, if (e is java.net.UnknownHostException) "offline" else e.message ?: "no answer")
+        } finally { c.disconnect() }
         got["error"]?.let { throw Failed((it as? JsonPrimitive)?.intOrNull ?: -1, got["message"]?.jsonPrimitive?.contentOrNull.orEmpty()) }
         return got
     }

@@ -29,7 +29,7 @@ needs that access because it's how Android shows an app what other players
 2. Install the APK.
 3. Turn **Scan apps with Play Protect** back on.
 
-Or, from a computer with USB debugging on: `adb install mild-lyrics-1.0.0.apk`.
+Or, from a computer with USB debugging on: `adb install mild-lyrics-1.0.01.apk`.
 
 On Android 13 and newer, the app may then not be allowed notification access
 ("Restricted setting"). Open **Settings ▸ Apps ▸ Mild Lyrics**, tap **⋮** in

@@ -66,7 +66,7 @@ fun Onboarding(set: Settings, queue: Queue, kinds: Kinds, allowed: Boolean, canR
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (step) {
                     0 -> {
-                        val loggedIn = set.spotifyDc.isNotBlank() || set.spotifyRefresh.isNotBlank()
+                        val loggedIn = set.spotifyDc.isNotBlank()
                         ObRow("Spotify", if (loggedIn) "Connected" else "Library, charts and suggestions") {
                             SmallButton(if (loggedIn) "Connected" else "Log in", primary = !loggedIn, enabled = !loggedIn) {
                                 ctx.startActivity(Intent(ctx, SpotifyWebLogin::class.java))

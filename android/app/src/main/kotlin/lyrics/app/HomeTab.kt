@@ -36,7 +36,10 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
     val station = queue.stationRef
     val tracks = queue.tracks
     val chart by produceState<List<SpTrack>?>(null) { value = withContext(Dispatchers.IO) { SpotifyLib.tracks(ctx, SpotifyLib.GLOBAL_TOP, 50) } }
-    val spShelves by produceState<List<SpShelf>?>(null) {
+    // Read again on every settings change: the login happens in its own
+    // screen, and a value read once kept the shelves away until a restart.
+    val spLogin = remember { lyrics.viewer.Settings(ctx) }.let { it.changed; SpotifyLib.loggedIn(ctx) }
+    val spShelves by produceState<List<SpShelf>?>(null, spLogin) {
         value = if (!SpotifyLib.loggedIn(ctx)) null else withContext(Dispatchers.IO) { SpotifyLib.home(ctx) }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = bottom)) {

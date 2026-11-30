@@ -18,7 +18,14 @@ import java.util.concurrent.ConcurrentHashMap
  * The songs the reader has hearted, by song key -- so a song liked while it
  * played in Spotify is the same heart when the same song plays from the phone.
  */
-class Likes(context: Context) {
+class Likes private constructor(context: Context) {
+    companion object {
+        @Volatile private var one: Likes? = null
+        /** The one in this process: the screens and the player's notification share it. */
+        fun get(context: Context): Likes =
+            one ?: synchronized(this) { one ?: Likes(context.applicationContext).also { one = it } }
+    }
+
     private val prefs = context.getSharedPreferences("mild-likes", Context.MODE_PRIVATE)
 
     /** Bumped on every change, for a screen reading [has] to redraw. */
@@ -45,11 +52,13 @@ class Likes(context: Context) {
                 prefs.edit().putLong(key, at).apply()
                 names.edit().putString(key, name ?: "$title\u0001$artist\u0001$album").apply()
                 version++
+                lyrics.player.Hearts.changed()
             }
         }
         else { e.putLong(key, System.currentTimeMillis()); names.edit().putString(key, "$title\u0001$artist\u0001$album").apply() }
         e.apply()
         version++
+        lyrics.player.Hearts.changed()
     }
 
     /** Every liked song whose name is known, newest first: (title, artist, album). */
@@ -390,8 +399,8 @@ class Heard private constructor(context: Context) {
 
     /** Songs heard by an artist, newest first, one row each. */
     fun byArtist(artist: String, n: Int = 8): List<Row> {
-        val a = artist.split(Regex("\\s*(?:,|&| feat\\.? | ft\\.? )\\s*")).first().lowercase()
-        if (a.isBlank()) return emptyList()
+        if (artist.isBlank()) return emptyList()
+        val a = lyrics.player.artistNames(artist).first().lowercase()
         // Straight down the log, newest first, stopping at [n]: going through
         // `recent` de-duplicated all three thousand rows to keep eight.
         val seen = HashSet<String>()
@@ -420,7 +429,7 @@ class Heard private constructor(context: Context) {
         @Suppress("UNUSED_EXPRESSION") version
         val since = System.currentTimeMillis() - days * 86400_000L
         return rows.filter { it.at >= since && it.artist.isNotBlank() }
-            .groupingBy { it.artist.split(Regex("\\s*(?:,|&| feat\\.? | ft\\.? )\\s*")).first() }.eachCount()
+            .groupingBy { lyrics.player.artistNames(it.artist).first() }.eachCount()
             .entries.sortedByDescending { it.value }.take(n).map { it.key to it.value }
     }
 

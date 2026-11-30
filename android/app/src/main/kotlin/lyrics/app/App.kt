@@ -25,6 +25,14 @@ class App : Application() {
         super.onCreate()
         // The overlays watch the players from the listener the system keeps bound.
         lyrics.media.MildNotificationListener.onConnected = { ctx, me -> Floating.watch(ctx, me) }
+        // The player's notification hearts songs in the same Likes the screens show.
+        val likes = Likes.get(this)
+        lyrics.player.Hearts.source = object : lyrics.player.Hearts.Source {
+            override fun has(title: String, artist: String) = likes.has(title, artist)
+            override fun toggle(title: String, artist: String, album: String) {
+                android.os.Handler(mainLooper).post { likes.toggle(title, artist, album) }
+            }
+        }
         val was = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, t ->
             try {

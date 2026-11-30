@@ -622,8 +622,9 @@ class Station private constructor(private val context: Context) {
      * YouTube Music's song radio for each seed, Spotify's when it answers,
      * Deezer's artist radio for the first, fused by rank; related artists'
      * top songs only when those are too few. Skips of a list's songs past
-     * those heard through halve its weight and leave it out at SRC_OUT.
-     * Blocking: the network thread.
+     * those heard through halve its weight and leave it out at SRC_OUT; the
+     * left-out lists come back as spares only when the rest cannot fill a run,
+     * so skipping never ends it. Blocking: the network thread.
      */
     private fun candidates(seeds: List<Track>, tally: Map<String, IntArray>,
                            spotify: ((String, String) -> List<Autoplay.Cand>?)?,
@@ -632,10 +633,15 @@ class Station private constructor(private val context: Context) {
         val lists = mutableListOf<List<Autoplay.Cand>>()
         val weights = mutableListOf<Double>()
         val names = mutableListOf<String>()
+        val spare = mutableListOf<Triple<List<Autoplay.Cand>, Double, String>>()   // left out at SRC_OUT
         fun add(got: List<Autoplay.Cand>?, w0: Double, name: String, hop: Int = 1): Int? {
             val net = Autoplay.srcNet(tally, name)
             said[name] = got?.size ?: -1
-            if (got.isNullOrEmpty() || net >= Autoplay.SRC_OUT) return null
+            if (got.isNullOrEmpty()) return null
+            if (net >= Autoplay.SRC_OUT) {
+                spare.add(Triple(got.map { it.copy(hop = hop) }, w0 * Math.pow(Autoplay.SRC_HALF, net.toDouble()), name))
+                return null
+            }
             lists.add(got.map { it.copy(hop = hop) })
             weights.add(w0 * Math.pow(Autoplay.SRC_HALF, net.toDouble()))
             names.add(name)
@@ -665,6 +671,10 @@ class Station private constructor(private val context: Context) {
                     add(AutoSources.dzTop(ra)?.take(4), 0.25, "dz-top:$ra")
             }
         }
+        val out = Autoplay.fuse(lists, weights, names, drop)
+        if (spare.isEmpty() || out.size >= Autoplay.AHEAD) return out
+        // every list soured: their songs not yet played carry on after the live ones (desktop 2026-11-29)
+        for ((l, w, n) in spare) { lists.add(l); weights.add(w); names.add(n); said["$n (spare)"] = l.size }
         return Autoplay.fuse(lists, weights, names, drop)
     }
 

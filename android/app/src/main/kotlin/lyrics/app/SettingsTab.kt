@@ -299,7 +299,7 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
                 }
             }
 
-            Section("Accounts", "Spotify, Last.fm", listOf("Spotify", "Last.fm", "Scrobble", "Spotify plays too", "Your own Spotify app", "Client ID", "Log in")) {
+            Section("Accounts", "Spotify, Last.fm", listOf("Spotify", "Last.fm", "Scrobble", "Spotify plays too", "Log in")) {
                 Accounts(set, changed, onSourcesChanged)
             }
 
@@ -451,7 +451,7 @@ private fun Chips(of: List<Pair<String, String>>, now: String, pick: (String) ->
 }
 
 /** The knobs whose note is shown under the name: instructions, not descriptions. */
-private val NOTE_SHOWN = setOf("genius_token", "spotify_refresh")
+private val NOTE_SHOWN = setOf("genius_token")
 
 /** Knobs the short list above already covers, or that drew on screens the new shell does not have. */
 private val COVERED = setOf("renderer", "font_scale", "theme", "any_player", "roman", "dynamic_color",
@@ -593,16 +593,17 @@ internal fun Field(value: String, onChange: (String) -> Unit, secret: Boolean = 
     }
 }
 
-/** Spotify: the login most readers want, and the developer-app login for following other devices. */
+/** Spotify's login, and Last.fm. */
 @Composable
 private fun Accounts(set: Settings, changed: () -> Unit, onSourcesChanged: () -> Unit) {
     val ctx = LocalContext.current
-    val loggedIn = set.spotifyDc.isNotBlank() || set.spotifyRefresh.isNotBlank()
+    val loggedIn = set.spotifyDc.isNotBlank()
     Line("Spotify", if (loggedIn) "Logged in · your library, charts and suggestions" else "Your library, charts and suggestions", rule = true) {
         SmallButton(if (loggedIn) "Log out" else "Log in with Spotify", primary = !loggedIn) {
             if (loggedIn) {
-                set.spotifyDc = ""; set.spotifyRefresh = ""; set.spotifySecret = ""
+                set.spotifyDc = ""
                 SpotifySession.forget(ctx)
+                SpotifyLib.forget()
                 android.webkit.CookieManager.getInstance().removeAllCookies(null)
                 onSourcesChanged(); changed()
             } else ctx.startActivity(Intent(ctx, SpotifyWebLogin::class.java))
@@ -616,13 +617,6 @@ private fun Accounts(set: Settings, changed: () -> Unit, onSourcesChanged: () ->
         Line("Spotify plays too", "Off where Spotify is linked to Last.fm itself, so plays are not counted twice", rule = true) {
             MildSwitch(fm.spotifyToo, "Spotify plays too") { fm.spotifyToo = it }
         }
-    }
-    if (shown("Your own Spotify app", "Client ID developer")) Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
-        Heads("Your own Spotify app", "To follow what Spotify plays on your other devices: make an app at " +
-              "developer.spotify.com, tick Web API, add the redirect ${SpotifyLogin.REDIRECT}, and log in with its Client ID.", null)
-        var client by remember { mutableStateOf(set.spotifyClient) }
-        Field(client, { client = it.trim(); set.spotifyClient = client }, placeholder = "Client ID",
-              end = { SmallButton("Log in", enabled = client.length >= 16) { SpotifyLogin.start(ctx, client) } })
     }
 }
 

@@ -25,6 +25,9 @@ const val KUGOU_DOWN = "https://lyrics.kugou.com/download"
 
 internal const val KRC_SLACK = 2.0
 
+/** Kugou's AI transcriptions name it in the header, not a line: 18% of words >1 s off, 38% coverage (desktop 2026-11-29). */
+internal val KRC_MACHINE = Regex("^\\[by:\\s*天琴实验室", RegexOption.MULTILINE)
+
 /** The static key a KRC body is XORed with, after "krc1". */
 private val KRC_KEY = byteArrayOf(
     0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
@@ -225,6 +228,7 @@ fun fromKugou(meta: Track, http: Http): JsonObject? {
             val down = http.json("$KUGOU_DOWN?ver=1&client=pc&id=${esc(id)}" +
                 "&accesskey=${esc(key)}&fmt=krc&charset=utf8") ?: continue
             val text = krc((down["content"] as? JsonPrimitive)?.content) ?: continue
+            if (KRC_MACHINE.containsMatchIn(text)) continue     // Kugou's own AI transcription
 
             val (items0, wrote) = krcItems(text)
             val items = furniture(krcHead(items0, title, artist), title, artist)

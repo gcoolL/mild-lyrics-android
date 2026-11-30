@@ -269,11 +269,6 @@ fun knobsOf(set: Settings): List<Knob> {
         Knob.Words("Genius token", { set.geniusToken }, { set.geniusToken = it },
                    "Genius has no anonymous door. Make a client at genius.com/api-clients and paste its " +
                        "access token here; without one, Genius is skipped.", "genius_token", S, secret = true),
-        Knob.Words("Spotify refresh token (paste)", { set.spotifyRefresh }, { set.spotifyRefresh = it },
-                   "instead of logging in above: a token from elsewhere, with the Client ID that issued it",
-                   "spotify_refresh", S, advanced = true, secret = true),
-        Knob.Words("…and its secret", { set.spotifySecret }, { set.spotifySecret = it },
-                   "only if that app has one", "spotify_secret", S, advanced = true, secret = true),
         Knob.Words("Prefer these people", { set.peoplePick }, { set.peoplePick = it },
                    "comma separated; their syncs win a tie", "people_pick", S),
         Knob.Words("Refuse these people", { set.peopleSkip }, { set.peopleSkip = it },

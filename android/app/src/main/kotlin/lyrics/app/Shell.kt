@@ -187,8 +187,8 @@ private fun MiniPlayer(now: NowInfo, act: NowActions, haze: dev.chrisbanes.haze.
 
 /** An artist's page by name: the online one, which also lists their songs on this phone. */
 fun openArtist(nav: Nav, queue: Queue, artist: String) {
-    val lead = artist.split(Regex("\\s*(?:,|&| feat\\.? | ft\\.? | x )\\s*")).first().trim().ifEmpty { artist }
-    if (lead.isBlank()) return
+    if (artist.isBlank()) return
+    val lead = lyrics.player.artistNames(artist).first()
     nav.open(LibPage.OnlineArtist(0, lead))
 }
 

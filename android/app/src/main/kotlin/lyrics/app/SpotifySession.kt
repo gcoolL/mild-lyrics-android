@@ -42,6 +42,9 @@ object SpotifySession {
     @Volatile private var grabbing = false
     @Volatile var lastFault = ""
         private set
+    /** Whether the last token Spotify gave was a logged-out one. */
+    @Volatile var anonymous = false
+        private set
 
     private val main = Handler(Looper.getMainLooper())
     private var web: WebView? = null
@@ -125,6 +128,10 @@ object SpotifySession {
                 val exp = o?.get("accessTokenExpirationTimestampMs")?.jsonPrimitive?.longOrNull
                     ?.takeIf { it > 0 } ?: (System.currentTimeMillis() + 3_000_000)
                 token = tok; expires = exp; lastFault = ""
+                anonymous = o?.get("isAnonymous")?.jsonPrimitive?.contentOrNull == "true"
+                android.util.Log.i("MildLyrics", "spotify token: " + (if (anonymous) "anonymous" else "logged in") +
+                    ", sp_dc " + (if (Settings(app).spotifyDc.isBlank()) "absent" else "present") +
+                    ", cookie jar " + (if (CookieManager.getInstance().getCookie(url).orEmpty().contains("sp_dc=")) "has sp_dc" else "no sp_dc"))
                 Settings(app).spotifySession = "$tok|$exp"
                 main.post { finish() }
             }

@@ -75,6 +75,14 @@ private val TRUSTED = setOf(
     // local files named "Artist - Title". The desktop trusts Spotify alone.
 )
 
+/**
+ * The artist as the player meant it. Spotify writes what it is playing FROM
+ * after the artist -- "The Weeknd • Recommended for you", "• Liked Songs" --
+ * and every lookup then searched for an artist by that name.
+ */
+internal fun ownArtist(pkg: String?, artist: String): String =
+    if (pkg == "com.spotify.music") artist.substringBefore(" \u2022 ").trim() else artist
+
 /** One player holding a session, as the picker shows it. */
 data class Player(
     val pkg: String,
@@ -152,8 +160,8 @@ class NowPlaying(private val context: Context) {
         val title = md.text(MediaMetadata.METADATA_KEY_TITLE)
         if (title.isBlank()) return@mapNotNull null
         Player(c.packageName ?: "", title,
-               md.text(MediaMetadata.METADATA_KEY_ARTIST)
-                   .ifBlank { md.text(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) },
+               ownArtist(c.packageName, md.text(MediaMetadata.METADATA_KEY_ARTIST)
+                   .ifBlank { md.text(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) }),
                playing(c))
     }
 
@@ -284,8 +292,8 @@ class NowPlaying(private val context: Context) {
 
         val rawTitle = md.text(MediaMetadata.METADATA_KEY_TITLE)
         if (rawTitle.isBlank()) return null
-        val rawArtist = md.text(MediaMetadata.METADATA_KEY_ARTIST)
-            .ifBlank { md.text(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) }
+        val rawArtist = ownArtist(c.packageName, md.text(MediaMetadata.METADATA_KEY_ARTIST)
+            .ifBlank { md.text(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) })
 
         // The same cleaning the desktop does, so a browser tab playing YouTube
         // Music becomes an artist and a title rather than a page heading --

@@ -88,11 +88,18 @@ fun timedOnly(doc: Doc): Doc = Doc(
 /**
  * Plain pasted lyrics as an untimed document. A line beginning `>` is the
  * answering voice, a bracketed run at either end is a backing vocal, and a
- * row of brackets alone is the line above's ad-lib.
+ * row of brackets alone is the line above's ad-lib -- unless it is one of a
+ * run of such rows, which are sung lines.
  */
 fun fromText(text: String): Doc {
     val lines = mutableListOf<Line>()
-    for (raw in text.replace("\r\n", "\n").split("\n")) {
+    val rows = text.replace("\r\n", "\n").split("\n").toMutableList()
+    for (i in bracketRuns(rows.map { it.trim().trimStart('>').trim().ifEmpty { null } })) {
+        val row = rows[i].trim()
+        val pre = if (row.startsWith(">")) ">" else ""
+        rows[i] = pre + unwrapped(row.substring(pre.length))
+    }
+    for (raw in rows) {
         var row = raw.trim()
         if (row.isEmpty()) continue
         var agent = "v1"
@@ -129,6 +136,30 @@ fun asText(doc: Doc): String = doc.lines.joinToString("\n") { ln ->
 }
 
 private val PAIRS = mapOf('(' to ')', '（' to '）')
+
+private fun bracketed(row: String): Boolean {
+    val (lead, head, tail) = peelBacking(cleanLine(row))
+    return lead.isEmpty() && (head.isNotEmpty() || tail.isNotEmpty())
+}
+
+/** Rows in runs of two or more brackets-only rows; null breaks a run. */
+fun bracketRuns(rows: List<String?>): Set<Int> {
+    val out = mutableSetOf<Int>()
+    val run = mutableListOf<Int>()
+    for (i in 0..rows.size) {
+        val row = rows.getOrNull(i)
+        if (row != null && bracketed(row)) { run.add(i); continue }
+        if (run.size > 1) out.addAll(run)
+        run.clear()
+    }
+    return out
+}
+
+/** A brackets-only row as the words it holds. */
+fun unwrapped(row: String): String {
+    val (lead, head, tail) = peelBacking(cleanLine(row))
+    return (if (lead.isNotEmpty()) head + lead + tail else head + tail).joinToString(" ")
+}
 
 /**
  * Split a line into (lead, ad-libs before it, ad-libs after it). A bracket in

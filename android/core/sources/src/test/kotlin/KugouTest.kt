@@ -58,4 +58,11 @@ class KugouTest {
         faults.take(6).forEach { println("    $it") }
         assertEquals(0, faults.size, "Kugou disagrees with the desktop on real data")
     }
+
+    @Test
+    fun kugouAiHeaderIsSeen() {
+        assertTrue(KRC_MACHINE.containsMatchIn("[id:\$00000000]\n[by:天琴实验室生成]\n[0,100]<0,100,0>a"))
+        assertTrue(KRC_MACHINE.containsMatchIn("[by:天琴实验室AI生成v1.0]"))
+        assertTrue(!KRC_MACHINE.containsMatchIn("[by:热心用户]\n[0,100]<0,100,0>天琴实验室"))
+    }
 }

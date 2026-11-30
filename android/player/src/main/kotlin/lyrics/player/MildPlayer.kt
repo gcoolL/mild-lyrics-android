@@ -40,7 +40,40 @@ class MildPlayer : MediaLibraryService() {
         /** The main player's audio session, for the visualiser; 0 before the service starts. */
         @Volatile var audioSession = 0
             private set
+
+        private val LIKE = androidx.media3.session.SessionCommand("mild.like", android.os.Bundle.EMPTY)
+        private val SHUFFLE = androidx.media3.session.SessionCommand("mild.shuffle", android.os.Bundle.EMPTY)
     }
+
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /**
+     * Like and shuffle beside the transport, in the notification and on the
+     * lock screen (Android shows two such buttons next to previous / next).
+     */
+    private fun layout(): List<androidx.media3.session.CommandButton> {
+        val p = session?.player
+        val md = p?.currentMediaItem?.mediaMetadata
+        val title = md?.title?.toString().orEmpty()
+        val liked = title.isNotEmpty() && Hearts.source?.has(title, md?.artist?.toString().orEmpty()) == true
+        val shuffled = p?.shuffleModeEnabled == true
+        return listOf(
+            androidx.media3.session.CommandButton.Builder(
+                if (liked) androidx.media3.session.CommandButton.ICON_HEART_FILLED
+                else androidx.media3.session.CommandButton.ICON_HEART_UNFILLED)
+                .setDisplayName(if (liked) "Remove from Liked songs" else "Like")
+                .setSessionCommand(LIKE)
+                .setEnabled(title.isNotEmpty() && Hearts.source != null)
+                .build(),
+            androidx.media3.session.CommandButton.Builder(
+                if (shuffled) androidx.media3.session.CommandButton.ICON_SHUFFLE_ON
+                else androidx.media3.session.CommandButton.ICON_SHUFFLE_OFF)
+                .setDisplayName("Shuffle " + if (shuffled) "on" else "off")
+                .setSessionCommand(SHUFFLE)
+                .build())
+    }
+
+    private fun relayout() { session?.setCustomLayout(layout()) }
 
     private var session: MediaLibrarySession? = null
     private val station by lazy { Station.get(this) }
@@ -57,6 +90,9 @@ class MildPlayer : MediaLibraryService() {
         audioSession = player.audioSessionId
         player.addListener(object : androidx.media3.common.Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) { audioSession = audioSessionId }
+            // The heart is the playing song's; the shuffle button shows the mode.
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) = relayout()
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = relayout()
         })
         fader = Fader(this, player) { build(forTail = true) }.also { it.start() }
         // Gapless is the default and is left alone: a record that runs one
@@ -64,6 +100,8 @@ class MildPlayer : MediaLibraryService() {
         session = MediaLibrarySession.Builder(this, player, Tree())
             .setSessionActivity(openApp())
             .build()
+        Hearts.onChange = { main.post { relayout() } }
+        relayout()
         caster = Caster(this, player, { session }, station).also { it.start() }
     }
 
@@ -120,11 +158,31 @@ class MildPlayer : MediaLibraryService() {
          * controller, which keeps it.
          */
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
-            if (!session.isMediaNotificationController(controller)) return super.onConnect(session, controller)
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
+            val b = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+                    .buildUpon().add(LIKE).add(SHUFFLE).build())
+                .setCustomLayout(layout())
+            if (session.isMediaNotificationController(controller))
+                b.setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
                     .remove(androidx.media3.common.Player.COMMAND_GET_TIMELINE).build())
-                .build()
+            return b.build()
+        }
+
+        override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo,
+                                     command: androidx.media3.session.SessionCommand,
+                                     args: android.os.Bundle): ListenableFuture<androidx.media3.session.SessionResult> {
+            val p = session.player
+            when (command.customAction) {
+                LIKE.customAction -> {
+                    val md = p.currentMediaItem?.mediaMetadata
+                    val title = md?.title?.toString().orEmpty()
+                    if (title.isNotEmpty()) Hearts.source?.toggle(title, md?.artist?.toString().orEmpty(), md?.albumTitle?.toString().orEmpty())
+                }
+                SHUFFLE.customAction -> p.shuffleModeEnabled = !p.shuffleModeEnabled
+                else -> return super.onCustomCommand(session, controller, command, args)
+            }
+            relayout()
+            return Futures.immediateFuture(androidx.media3.session.SessionResult(androidx.media3.session.SessionResult.RESULT_SUCCESS))
         }
 
         override fun onGetLibraryRoot(s: MediaLibrarySession, browser: MediaSession.ControllerInfo,
@@ -194,7 +252,7 @@ class MildPlayer : MediaLibraryService() {
             id == "playlists" -> library.playlists().map { folder("playlist:${it.id}", it.name) }
             id.startsWith("album:") -> songs(tracks.filter { it.albumId.toString() == id.substringAfter(':') }
                                                .sortedBy { it.place })
-            id.startsWith("artist:") -> songs(tracks.filter { it.artist.ifBlank { "Unknown artist" } == id.substringAfter(':') })
+            id.startsWith("artist:") -> songs(songsBy(tracks, id.substringAfter(':')))
             id.startsWith("genre:") -> library.genres().firstOrNull { it.id.toString() == id.substringAfter(':') }
                 ?.let { g -> songs(g.trackIds.mapNotNull { byId(it) }) }.orEmpty()
             id.startsWith("playlist:") -> library.playlists().firstOrNull { it.id.toString() == id.substringAfter(':') }
@@ -239,6 +297,7 @@ class MildPlayer : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        Hearts.onChange = null
         fader?.stop(); fader = null
         caster?.stop(); caster = null
         station.detach()

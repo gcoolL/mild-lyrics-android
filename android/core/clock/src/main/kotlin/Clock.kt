@@ -22,6 +22,10 @@ const val SEEK_JUMP = 2.0
 
 /** How long after a seek by hand the player's coming back to "Playing" is the seek settling, not an unpause. */
 const val SEEK_SETTLE = 3.0
+
+/** After a seek by hand, a reading this far from it ([SEEK_FAR] s), this soon ([SEEK_GRACE] s), is the old place. */
+const val SEEK_GRACE = 1.5
+const val SEEK_FAR = 1.0
 const val RESUME_STEP_FLOOR = 0.06
 const val RESUME_MEASURE = 2.0
 const val UNPAUSE_DELAY = 0.25
@@ -134,6 +138,8 @@ class Clock(
     private var resumeLead = 0.0
     private var biasTid: String? = null
     private var soughtAt = -1e9
+    /** The last seek by hand, until a reading agrees with it: (where, when, which song). */
+    private var sought: Triple<Double, Double, String?>? = null
 
     var lastError: String? = null; private set
 
@@ -175,6 +181,16 @@ class Clock(
         val at = got.at
         val engine = got.source == "engine"
         if (wantVol) volume = got.volume
+        // A reading taken before the player had moved (a poll in flight, or a player slow to
+        // say so) pulled the words back off the tapped line until the next one. Desktop 1.2.4.1.
+        sought?.let { (to, wh, sTid) ->
+            val want = if (status0 == "Playing") to + maxOf(0.0, at - wh) else to
+            if (tid != sTid || at - wh > SEEK_GRACE) sought = null
+            else if (at < wh || kotlin.math.abs(pos - want) > SEEK_FAR) {
+                this.tid = tid; this.status = status0; this.meta = got.meta
+                return
+            } else sought = null
+        }
         this.tid = tid
         this.status = status0
         this.meta = got.meta
@@ -301,6 +317,7 @@ class Clock(
             // when it actually landed.
             at_ = began + (now() - began) / 2
             if (!keepHold) { bias = 0.0; soughtAt = at_ }
+            sought = Triple(raw_, began, tid)
         }
     }
 

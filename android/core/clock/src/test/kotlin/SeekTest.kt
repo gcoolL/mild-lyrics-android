@@ -40,4 +40,39 @@ class SeekTest {
         t += 0.2; clock.apply(r("Playing", 31.5, t, "local"))
         assertEquals(31.5, clock.position(), 0.02)
     }
+
+    @Test
+    fun aReadingFromBeforeTheSeekDoesNotPullTheWordsBack() {
+        var t = 10.0
+        val clock = Clock(now = { t })
+        clock.apply(r("Playing", 40.0, t))
+        t += 0.25; clock.apply(r("Playing", 40.25, t))
+        clock.seek(120.0)
+        t += 0.1; clock.apply(r("Playing", 40.45, t))       // Spotify has not moved yet
+        assertEquals(120.1, clock.position(), 0.02, "the old place is not taken")
+        t += 0.1; clock.apply(r("Playing", 120.2, t))       // it has moved
+        t += 0.25; clock.apply(r("Playing", 41.0, t))       // after that, a real jump is believed
+        assertEquals(41.0, clock.position(), 0.02)
+    }
+
+    @Test
+    fun aSeekThePlayerNeverMadeGivesWay() {
+        var t = 10.0
+        val clock = Clock(now = { t })
+        clock.apply(r("Playing", 50.0, t))
+        clock.seek(200.0)
+        repeat(8) { t += 0.25; clock.apply(r("Playing", 50.0 + (t - 10.0), t)) }
+        assertEquals(52.0, clock.position(), 0.05)
+    }
+
+    @Test
+    fun aPauseDuringTheGraceIsHeard() {
+        var t = 10.0
+        val clock = Clock(now = { t })
+        clock.apply(r("Playing", 50.0, t))
+        clock.seek(30.0)
+        t += 0.1; clock.apply(r("Paused", 70.0, t))
+        assertEquals("Paused", clock.status)
+        assertEquals(30.0, clock.position(), 0.02)
+    }
 }

@@ -372,11 +372,16 @@ object Strip {
         // -1 until a song has been seen playing: the grace is for a song that WAS going, and given
         // at the strip's opening it put a paused song's line up for two seconds on every tab out.
         var stillAt by remember { mutableLongStateOf(-1L) }
+        // The grace is the song that was playing's own: when the followed player changed with it
+        // (a video buffering handed it to a paused Spotify), the other song's line came up for two seconds.
+        val songNow = "${reading?.who}|${reading?.meta?.title}|${reading?.meta?.artist}"
+        val lastSung = remember { arrayOf("") }
         LaunchedEffect(playing) {
             if (playing) stillAt = 0L
             else if (stillAt == 0L) { stillAt = android.os.SystemClock.elapsedRealtime(); delay(2100); stillAt = -1L }
         }
-        val sounding = playing || stillAt > 0L
+        if (playing) lastSung[0] = songNow
+        val sounding = playing || (stillAt > 0L && songNow == lastSung[0])
         val cue = if (captions) cues.orEmpty().lastOrNull { it.start <= vpos }?.takeIf { vpos < it.end + 0.3 } else null
         // Nothing to show takes no room at all: an empty strip was still a box over the video's controls.
         val showing = cue != null || (!captions && leads.isNotEmpty() && sounding) || menu
@@ -451,7 +456,10 @@ object Strip {
 
     private fun videoNow(f: Follow): Video? {
         val c = runCatching { f.nowPlaying.sessions() }.getOrNull()
-            ?.firstOrNull { it.packageName in lyrics.media.YT_APPS && it.playbackState?.state == android.media.session.PlaybackState.STATE_PLAYING }
+            // Buffering is still the video: dropped then, the strip went back to whatever song was
+            // paused behind it and put that song's line over the video until it played again.
+            ?.firstOrNull { it.packageName in lyrics.media.YT_APPS && it.playbackState?.state.let {
+                s -> s == android.media.session.PlaybackState.STATE_PLAYING || s == android.media.session.PlaybackState.STATE_BUFFERING } }
             ?: return null
         val md = c.metadata ?: return null
         val ps = c.playbackState ?: return null

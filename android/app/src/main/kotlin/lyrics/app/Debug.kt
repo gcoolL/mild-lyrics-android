@@ -52,10 +52,21 @@ object Debug {
     /** What the visualiser hears, for the full overlay and the report. */
     @Volatile var viz: (() -> String)? = null
 
+    /** The screen's refresh rate right now, Hz; 0 where it cannot be read. */
+    @Suppress("DEPRECATION")
+    private fun screenHz(context: Context): Float = runCatching {
+        val d = if (android.os.Build.VERSION.SDK_INT >= 30) context.display
+                else context.getSystemService(android.view.WindowManager::class.java)?.defaultDisplay
+        d?.refreshRate ?: 0f
+    }.getOrDefault(0f)
+
     fun rows(level: String, held: Lyrics.Held?, reading: lyrics.clock.Reading?, set: Settings,
              offset: Float, outDelay: Float, lines: Int, context: Context): List<List<Run>> {
         val out = mutableListOf<List<Run>>()
-        val cap = Power.fps(set)
+        // The most frames there can be: the cap, or the screen's own rate now where it is lower. Phones
+        // drop the screen to 60 Hz and back by themselves; the cap alone said 120 over a 60 Hz screen.
+        val hz = screenHz(context)
+        val cap = if (hz > 1f) minOf(Power.fps(set), hz) else Power.fps(set)
         val st = Frames.stats()
         out += if (st == null) listOf(Run("fps …", "dim")) else {
             val playing = reading?.status == "Playing"

@@ -87,6 +87,7 @@ enum class Page(val label: String, val preview: Boolean) {
 
 private fun seconds(v: Float) = "%+.2f s".format(v)
 private fun percent(v: Float) = "%.0f%%".format(v * 100)
+private fun amount(v: Float) = if (v <= 0f) "off" else "%.2f".format(v)
 
 /** The whole table. */
 fun knobsOf(set: Settings): List<Knob> {
@@ -99,6 +100,9 @@ fun knobsOf(set: Settings): List<Knob> {
         Knob.Heading("How the words are drawn", L),
         Knob.Choice("Renderer", RENDER_MODES, { set.renderer }, { set.renderer = it },
                     "how the column moves and lights", "renderer", L),
+        Knob.Choice("Reduce motion", Choices.reduceMotion, { set.reduceMotion }, { set.reduceMotion = it },
+                    "calm less animation accessibility bounce springs dizzy sickness; auto follows the phone's own setting",
+                    "reduce_motion", L),
         Knob.Choice("Alignment", Choices.align, { set.align }, { set.align = it }, key = "align", page = L),
         Knob.Number("Size", 0.5f, 3f, { set.fontScale }, { set.fontScale = it },
                     "pinch the lyrics to change this too", "font_scale", L, shown = { "%.2f×".format(it) }),
@@ -125,11 +129,6 @@ fun knobsOf(set: Settings): List<Knob> {
         Knob.Number("Focus", 0f, 10f, { set.focus.toFloat() }, { set.focus = it.toInt() },
                     "keep this many lines either side, or 0 for all of them", "focus", L,
                     shown = { if (it < 0.5f) "all" else it.toInt().toString() }),
-        Knob.Number("Emphasis hold", 0f, 1.5f, { set.syllHold }, { set.syllHold = it },
-                    "how long a piece must be held to be emphasised", "syll_hold", L, advanced = true),
-        Knob.Number("Float up", 0f, 3f, { set.floatUp }, { set.floatUp = it },
-                    "how fast a word leaves once it has been sung", "float_up", L, advanced = true),
-        Knob.Number("Word spin", 0f, 2f, { set.spin }, { set.spin = it }, key = "spin", page = L, advanced = true),
         Knob.Choice("Sung colour", listOf("auto", "white"), { set.sungColor }, { set.sungColor = it },
                     "white, or lifted from the cover", "sung_color", L),
         Knob.Choice("Second voice", Choices.duetColor, { set.duetColor }, { set.duetColor = it },
@@ -156,6 +155,7 @@ fun knobsOf(set: Settings): List<Knob> {
         Knob.Number("Background dim", 0f, 1f, { set.bgDim }, { set.bgDim = it }, key = "bg_dim", page = L, shown = ::percent),
         Knob.Toggle("True black", { set.trueBlack }, { set.trueBlack = it }, "pure black under the colours, for an OLED screen",
                     "true_black", L),
+        Knob.Toggle("Vignette", { set.vignette }, { set.vignette = it }, "dark top and bottom edges", "vignette", L),
         Knob.Number("Background motion", 0f, 2f, { set.bgMotion }, { set.bgMotion = it }, key = "bg_motion", page = L),
         Knob.Number("Fade", 0f, 3f, { set.bgFade }, { set.bgFade = it },
                     "seconds for one song's background to become the next", "bg_fade", L, advanced = true),
@@ -174,8 +174,6 @@ fun knobsOf(set: Settings): List<Knob> {
                     key = "kawarp_scale", page = L, shown = { "%.1f×".format(it) }),
         Knob.Toggle("Animated cover", { set.motionArt }, { set.motionArt = it },
                     "Apple Music's motion artwork, where the album has one", "motion_art", L),
-        Knob.Toggle("Halo for cover", { set.artHalo }, { set.artHalo = it },
-                    "a soft glow around the artwork", "art_halo", L),
 
         Knob.Heading("Visualiser", L),
         Knob.Number("Visualiser", 0f, 3f, { set.viz }, { set.viz = it },
@@ -183,10 +181,14 @@ fun knobsOf(set: Settings): List<Knob> {
                     "viz", L, shown = { if (it <= 0f) "off" else "%.2f".format(it) }),
         Knob.Choice("Visualiser mode", VIZ_MODES, { set.vizMode }, { set.vizMode = it }, key = "viz_mode", page = L),
         Knob.Number("Visualiser dim", 0f, 1f, { set.vizDim }, { set.vizDim = it }, key = "viz_dim", page = L, shown = { "%.2f".format(it) }),
+        Knob.Toggle("Visualiser on cover", { set.artHalo }, { set.artHalo = it }, key = "art_halo", page = L),
+        Knob.Choice("Cover visualiser", ART_VIZ_MODES, { set.artViz }, { set.artViz = it }, key = "art_viz", page = L),
         Knob.Number("Beat response", 0f, 3f, { set.beat }, { set.beat = it },
                     "the background swells on the beat and turns its colours at each new section", "beat", L,
                     advanced = true, shown = { "%.2f".format(it) }),
         Knob.Heading("The layout", L),
+        Knob.Toggle("Sound quality", { set.showQuality }, { set.showQuality = it },
+                    "audio format, bitrate or bit depth, under the artist's name", "show_quality", L),
         Knob.Toggle("Status notifications", { set.statusPills }, { set.statusPills = it },
                     "small notices over the lyrics: crossfade, sleep timer, loop, recognised", "status_pills", L),
         Knob.Toggle("Cover panel", { set.panel }, { set.panel = it }, "on a wide screen, beside the words", "panel", L),
@@ -199,6 +201,24 @@ fun knobsOf(set: Settings): List<Knob> {
                     "the screens around the words; the lyrics stay on the cover's own colours", "theme", L),
         Knob.Toggle("Wallpaper colours", { set.dynamicColor }, { set.dynamicColor = it },
                     "buttons and sheets take Material You's colours (Android 12+)", "dynamic_color", L),
+
+        Knob.Heading("Troll", L),
+        Knob.Number("Word spin", 0f, 2f, { set.spin }, { set.spin = it }, key = "spin", page = L, advanced = true, shown = ::amount),
+        Knob.Number("No gravity", 0f, 3f, { set.zeroG }, { set.zeroG = it }, "every word floats loose", "zero_g", L,
+                    advanced = true, shown = ::amount),
+        Knob.Number("Clouds", 0f, 3f, { set.clouds }, { set.clouds = it }, "lines drift in on clouds", "clouds", L,
+                    advanced = true, shown = ::amount),
+        Knob.Number("Float away", 0f, 3f, { set.floatUp }, { set.floatUp = it },
+                    "how fast a word leaves once it has been sung", "float_up", L, advanced = true, shown = ::amount),
+        Knob.Number("Off by one", 0f, 1f, { set.offByOne }, { set.offByOne = it }, "the column sits on the wrong line", "off_by_one", L,
+                    advanced = true, shown = ::percent),
+        Knob.Number("Lost scrolling", 0f, 3f, { set.searching }, { set.searching = it }, "the column goes looking for the lyrics",
+                    "searching", L, advanced = true, shown = ::amount),
+        Knob.Number("Peppers", 0f, 3f, { set.peppers }, { set.peppers = it }, key = "peppers", page = L, advanced = true, shown = ::amount),
+        Knob.Number("Jelly lines", 0f, 3f, { set.jelly }, { set.jelly = it }, "every word bends as it is sung (amll)", "jelly", L,
+                    advanced = true, shown = ::amount),
+        Knob.Choice("Periodic table", lyrics.render.Periodic.MODES, { set.periodic }, { set.periodic = it },
+                    "the words spelt in chemical elements", "periodic", L, advanced = true),
 
         Knob.Heading("Reading", W),
         Knob.Choice("Typeface", Choices.font.map { it.first }, { set.font }, { set.font = it },
@@ -239,6 +259,8 @@ fun knobsOf(set: Settings): List<Knob> {
         Knob.Heading("Credits", W),
         Knob.Toggle("Credits on top", { set.creditsTop }, { set.creditsTop = it },
                     "writers and sync makers before the first line", "credits_top", W),
+        Knob.Toggle("Pin credits", { set.creditsPin }, { set.creditsPin = it },
+                    "held at the edge of the screen while the song plays", "credits_pin", W),
         Knob.Toggle("Sync makers' faces", { set.creditFaces }, { set.creditFaces = it }, key = "credit_faces_on", page = W, advanced = true),
 
         Knob.Heading("The clock", T),
@@ -247,6 +269,8 @@ fun knobsOf(set: Settings): List<Knob> {
                     "offset", T, shown = ::seconds),
         Knob.Number("Scroll lead", 0f, 2f, { set.scrollLead }, { set.scrollLead = it },
                     "how long before a line the column starts moving to it", "scroll_lead", T, shown = { "%.2f s".format(it) }),
+        Knob.Choice("Overlapping lines scroll at", Choices.scrollWhen, { set.scrollWhen }, { set.scrollWhen = it },
+                    key = "scroll_when", page = T),
         Knob.Toggle("Resume button", { set.resumeButton }, { set.resumeButton = it },
                     "after scrolling by hand, stay there until Resume is tapped", "resume_button", T),
         Knob.Choice("Unpause", Choices.unpauseMode, { set.unpauseMode }, { set.unpauseMode = it },
@@ -273,6 +297,8 @@ fun knobsOf(set: Settings): List<Knob> {
                    "comma separated; their syncs win a tie", "people_pick", S),
         Knob.Words("Refuse these people", { set.peopleSkip }, { set.peopleSkip = it },
                    "comma separated; their syncs are never shown", "people_skip", S),
+        Knob.Toggle("Always use a file's own lyrics", { set.fileFirst }, { set.fileFirst = it },
+                    "the lyrics beside a song's file or in its tags, whatever the sources have", "file_first", S),
         Knob.Toggle("Uncensor words", { set.uncensor }, { set.uncensor = it },
                     "fill in masked words (f**k) from LRCLIB or Genius -- never on a clean edit or a community sync",
                     "uncensor", S),
@@ -280,8 +306,6 @@ fun knobsOf(set: Settings): List<Knob> {
                     "the next songs' lyrics, fetched before they play", "fetch_ahead", S, shown = { "%.0f tracks".format(it) }),
         Knob.Toggle("Recognise by sound", { set.recognise }, { set.recognise = it },
                     "listen with the microphone when a song cannot be named or found (radio, a browser tab)", "recognise", S),
-        Knob.Toggle("NetEase word timing on line-timed lyrics", { set.neGraft }, { set.neGraft = it },
-                    key = "ne_graft", page = S, advanced = true),
     ) + listOf<Knob>(Knob.Heading("Sources, in order", S)) + SOURCE_IDS.map { (id, name) ->
         Knob.Toggle(name, { set.sourceOn(id) }, { set.setSourceOn(id, it) }, key = "src_$id", page = S)
     } + listOf<Knob>(Knob.Heading("Blends", S, advanced = true)) + BLEND_KEYS.map { (key, name) ->
@@ -295,8 +319,18 @@ fun knobsOf(set: Settings): List<Knob> {
                     "smart: as long as the songs' own ends and starts allow", "home_fade", P),
         Knob.Toggle("Even out volume", { set.level }, { set.level = it }, "loud songs turned down to one level", "home_level", P),
         Knob.Toggle("Waveform seek bar", { set.seekWave }, { set.seekWave = it }, "for songs on the phone", "home_seek_wave", P),
+        Knob.Number("Fetch songs ahead", 0f, 5f, { set.songsAhead.toFloat() }, { set.songsAhead = it.toInt() },
+                    "the coming songs saved whole while on Wi-Fi, so they start at once", "home_ahead", P,
+                    shown = { if (it < 0.5f) "off" else "%.0f".format(it) }),
         Knob.Choice("Offline", Choices.offline, { set.offline }, { set.offline = it },
                     "on: only what is on the phone, and no autoplay from the network; auto follows the connection", "home_offline", P),
+        Knob.Toggle("Lyrics while offline", { set.offlineWords }, { set.offlineWords = it },
+                    "with Offline on, lyrics are still looked up", "home_offline_words", P),
+        Knob.Choice("Keep heard songs", Choices.keepHeard, { set.keepHeard }, { set.keepHeard = it },
+                    "songs played from YouTube stay on the phone, to play again without a connection", "home_keep", P),
+        Knob.Toggle("Prefer word-by-word lyrics", { set.preferWbw }, { set.preferWbw = it }, "in suggestions and autoplay", "home_prefer_wbw", P),
+        Knob.Toggle("Leave out songs I skip", { set.dropSkips }, { set.dropSkips = it },
+                    "skipped twice: no longer suggested or put on by autoplay", "home_drop_skips", P),
         Knob.Toggle("Identify songs", { set.identify }, { set.identify = it },
                     "match files to the song they are, by tags or file name", "home_identify", P, advanced = true),
         Knob.Toggle("Coming soon", { set.shelfSoon }, { set.shelfSoon = it }, "a Home shelf of upcoming releases", "home_shelf_soon", P),
@@ -310,6 +344,13 @@ fun knobsOf(set: Settings): List<Knob> {
                     "under the library, while something plays", "browse_now", P),
         Knob.Heading("Mini player", P),
         Knob.Toggle("Ad-libs in the mini player", { set.miniAdlibs }, { set.miniAdlibs = it }, key = "home_mini_adlibs", page = P),
+        Knob.Heading("Up next", P),
+        Knob.Toggle("Up next pop-up", { set.upnext }, { set.upnext = it },
+                    "a status popup over the lyrics naming the next song", "upnext", P),
+        Knob.Number("Up next: shows with", 5f, 120f, { set.upnextAt }, { set.upnextAt = Math.round(it / 5f) * 5f },
+                    key = "upnext_at", page = P, shown = { "%.0fs left".format(Math.round(it / 5f) * 5f) }),
+        Knob.Number("Up next: stays for", 2f, 30f, { set.upnextFor }, { set.upnextFor = Math.round(it).toFloat() },
+                    key = "upnext_for", page = P, shown = { "%.0fs".format(it) }),
         Knob.Heading("Desktop lyrics", P),
         Knob.Toggle("Desktop lyrics", { set.strip }, { set.strip = it },
                     "the sung line and the next over other apps, like captions over a video; needs permission to appear on top", "home_strip", P),
@@ -360,5 +401,11 @@ fun Knob.applies(set: Settings): Boolean = when {
     key.startsWith("mesh_") -> set.bg == "mesh"
     key == "bg_motion" -> set.bg != "solid"
     key == "viz_mode" || key == "viz_dim" -> set.viz > 0f
+    key == "art_viz" -> set.artHalo
+    key.startsWith("upnext_") -> set.upnext
     else -> true
 }
+
+/** Listen along's own row, drawn in its section. */
+fun guestsKnob(set: Settings): Knob =
+    Knob.Choice("Listeners can add songs", Choices.guests, { set.guests }, { set.guests = it }, key = "home_guests", page = Page.PLAYER)

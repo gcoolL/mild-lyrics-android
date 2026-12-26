@@ -45,5 +45,16 @@ fun softScale(src: Bitmap, factor: Float): Bitmap {
 /** How much blur one level of distance is, as [softScale] takes it. */
 fun blurFactor(level: Int): Float = 1f + level
 
+/** The lyric size the depth blur was set by (the desktop's BLUR_PX). */
+private const val BLUR_PX = 46f
+
+/**
+ * The same for a line of lyrics at [textPx]: a level reaches a number of
+ * pixels, so small lyrics (a floating window, a cover screen) were blurred,
+ * and their glow spread, further for their size than big ones. Bigger text
+ * keeps the reach it had (the desktop's `blur_reach`, 2026-12-17).
+ */
+fun blurFactor(level: Int, textPx: Float): Float = 1f + level * (textPx / BLUR_PX).coerceIn(0.2f, 1f)
+
 /** The padding a bitmap needs around it to hold the blur at [level]. */
 fun blurPad(level: Int): Int = 10 + level * 6

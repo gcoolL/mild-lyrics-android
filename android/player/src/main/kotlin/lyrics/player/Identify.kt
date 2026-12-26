@@ -1,5 +1,6 @@
 package lyrics.player
 
+import lyrics.document.writeWhole
 import android.content.Context
 import org.json.JSONObject
 import java.io.File
@@ -34,6 +35,10 @@ class Identify(private val ctx: Context) {
                                             album = o.optString("album").ifEmpty { t.album })
     }
 
+    /** Its details were changed by hand: what was found for it no longer stands over them, and is not looked for again. */
+    @Synchronized
+    fun byHand(id: Long) { known.put(id.toString(), JSONObject().put("hand", true)); runCatching { file.writeWhole(known.toString()) } }
+
     /** Ask about the unsure tracks not asked about yet (blocking; a worker). How many were named. */
     fun run(list: List<Track>, most: Int = 40): Int {
         var named = 0
@@ -47,7 +52,7 @@ class Identify(private val ctx: Context) {
             if (hit != null) named++
             Thread.sleep(250)
         }
-        synchronized(this) { runCatching { file.writeText(known.toString()) } }
+        synchronized(this) { runCatching { file.writeWhole(known.toString()) } }
         return named
     }
 

@@ -6,17 +6,23 @@ plugins {
 android {
     namespace = "lyrics.player"
     compileSdk = 36
-    defaultConfig { minSdk = 26 }
+    defaultConfig {
+        minSdk = 26
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
     }
     kotlinOptions { jvmTarget = "21" }
     testOptions { unitTests.isReturnDefaultValues = true }
+    // A stand-in speaker, for the tests here and on a device.
+    sourceSets { for (t in listOf("test", "androidTest")) getByName(t).java.srcDir("src/fake/kotlin") }
 }
 
 dependencies {
     api(project(":core:document"))
+    implementation(project(":core:clock"))
     // Media3 is the player and the session in one: ExoPlayer for the audio,
     // MediaLibraryService for the lock screen -- and, because the viewer reads
     // whatever is playing through MediaSessionManager, publishing a session is
@@ -36,4 +42,9 @@ dependencies {
     // work out the stream URL -- which is most of its size.
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")
     testImplementation(kotlin("test"))
+    androidTestImplementation(kotlin("test"))
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    // Android's own org.json is a stub under a JVM test.
+    testImplementation("org.json:json:20240303")
 }

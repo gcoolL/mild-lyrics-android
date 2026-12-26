@@ -23,15 +23,22 @@ class SessionTest {
         override fun seek(to: Double) { pos = to; did += "seek=${"%.1f".format(to)}" }
         override fun volume(v: Double) { did += "vol=$v" }
         override fun jump(i: Int) { did += "jump=$i" }
+        /** A player that takes a song but can't start it. */
+        @Volatile var dead = false
         override fun playRows(rows: List<Row>, pos: Double, playing: Boolean) {
-            row = rows[0]; queue = rows.drop(1); this.pos = 0.0; this.playing = playing; did += "rows=${rows[0].title}"
+            row = rows[0]; queue = rows.drop(1); this.pos = 0.0; this.playing = playing && !dead; did += "rows=${rows[0].title}"
         }
         /** A real player's pause lands a moment after it is asked for; this one, after [pauseLag] ms. */
         @Volatile var pauseLag = 0L
         /** A stalled player: the pause never lands. */
         @Volatile var stuck = false
+        /** Paused under another app's sound (audio focus lost for a while): still meaning to play. */
+        @Volatile var held = false
+        /** The other app lets go of the sound: a held player starts again by itself. */
+        fun focusBack() { if (held) { held = false; playing = true } }
         override fun pause() {
             did += "pause"
+            held = false
             if (stuck) return
             if (pauseLag == 0L) playing = false
             else Thread { Thread.sleep(pauseLag); playing = false }.start()
@@ -44,6 +51,7 @@ class SessionTest {
         override var on = false
         override var cloud = false
         override var known: Map<String, Pair<String, String>> = emptyMap()
+        override var old: List<ByteArray> = emptyList()
     }
 
     private fun waitFor(what: String, secs: Double = 8.0, ok: () -> Boolean) {
@@ -94,6 +102,8 @@ class SessionTest {
             // B takes the playing over: A pauses, B plays A's song and queue from A's place. A's pause
             // lands late, as a real player's does: that must not read as A starting again.
             pa.playing = true
+            // (once A knows it plays: taken in the same instant, the playing it had yet to see was a new start)
+            waitFor("A plays again") { b.playing()?.playing == true }
             pa.pauseLag = 600
             b.takeHere()
             waitFor("handed") { pb.row?.title == "Picked On B" && "pause" in pa.did }
@@ -171,6 +181,146 @@ class SessionTest {
         }
     }
 
+    /**
+     * The phone's own song was held quiet by another app (a video) when the PC
+     * started playing; opened again, the other app let go of the sound and the
+     * old song started by itself, and took the playing from the PC.
+     */
+    @Test fun heldSongDoesNotComeBackOverTheFollowedOne() {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val pa = Player("A"); val pb = Player("B")
+        val ka = Mem("aaaa000000000031", "PC A"); val kb = Mem("bbbb000000000032", "Phone B")
+        val a = Session(ka, pa, http, "pc", broadcasts = { emptyList() }, port = 45331,
+            hints = listOf(InetSocketAddress(lo, 45332)))
+        val b = Session(kb, pb, http, "phone", broadcasts = { emptyList() }, port = 45332,
+            hints = listOf(InetSocketAddress(lo, 45331)))
+        val code = a.newKey()
+        assertTrue(b.useCode(code))
+        val feed = Thread { while (!Thread.currentThread().isInterrupted) { a.update(pa.now()); b.update(pb.now()); runCatching { Thread.sleep(50) } } }
+        feed.isDaemon = true
+        try {
+            waitFor("linked") { a.deviceList().any { it.online && !it.here } && b.deviceList().any { it.online && !it.here } }
+            pb.row = Row("Old Phone Song", "Else", length = 180.0); pb.playing = false; pb.held = true
+            pa.row = Row("On The PC", "Someone", length = 200.0); pa.playing = true; pa.pos = 30.0
+            feed.start()
+            waitFor("B follows A") { b.playing()?.title == "On The PC" }
+            waitFor("B's held song let go") { "pause" in pb.did }
+            pb.focusBack()
+            Thread.sleep(1500)
+            assertFalse(pb.playing, "the held song started again")
+            assertEquals(ka.me, b.active)
+            assertEquals(ka.me, a.active)
+            assertTrue(pa.playing && "pause" !in pa.did, "the PC was stood down")
+
+            // The same, while the phone was the playing device when the PC started.
+            b.takeHere()
+            waitFor("B plays") { b.active == kb.me && a.active == kb.me && pb.playing }
+            pb.playing = false; pb.held = true; pb.did.clear()
+            pa.row = Row("PC Again", "Someone", length = 200.0); pa.playing = true
+            a.update(pa.now())
+            Thread.sleep(300)
+            // A fresh start on A (as a press of play there does: no newer "since" otherwise).
+            a.javaClass.getDeclaredMethod("claim").apply { isAccessible = true }.let { m ->
+                val loop = a.javaClass.getDeclaredField("loop").apply { isAccessible = true }.get(a)
+                    as java.util.concurrent.ScheduledExecutorService
+                loop.submit { m.invoke(a) }.get()
+            }
+            waitFor("B stands down") { b.active == ka.me && "pause" in pb.did }
+            pb.focusBack()
+            Thread.sleep(1500)
+            assertFalse(pb.playing, "the held song started again after a stand-down")
+            assertEquals(ka.me, b.active)
+            feed.interrupt()
+        } finally {
+            feed.interrupt(); a.close(); b.close()
+        }
+    }
+
+    /** Two linked sessions, A playing [song] at 40 s, the feed running; [body] gets them. */
+    private fun linkedPlaying(base: Int, song: String, body: (Session, Session, Player, Player, Mem, Mem) -> Unit) {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val pa = Player("A"); val pb = Player("B")
+        val ka = Mem("aaaa0000000000${base}", "Phone A"); val kb = Mem("bbbb0000000000${base}", "PC B")
+        val a = Session(ka, pa, http, "phone", broadcasts = { emptyList() }, port = 45300 + base,
+            hints = listOf(InetSocketAddress(lo, 45301 + base)))
+        val b = Session(kb, pb, http, "pc", broadcasts = { emptyList() }, port = 45301 + base,
+            hints = listOf(InetSocketAddress(lo, 45300 + base)))
+        assertTrue(b.useCode(a.newKey()))
+        val feed = Thread { while (!Thread.currentThread().isInterrupted) { a.update(pa.now()); b.update(pb.now()); runCatching { Thread.sleep(50) } } }
+        feed.isDaemon = true
+        try {
+            waitFor("linked") { a.deviceList().any { it.online && !it.here } && b.deviceList().any { it.online && !it.here } }
+            pa.row = Row(song, "Someone", length = 200.0); pa.playing = true; pa.pos = 40.0
+            feed.start()
+            waitFor("B hears A") { b.playing()?.title == song }
+            body(a, b, pa, pb, ka, kb)
+        } finally {
+            feed.interrupt(); a.close(); b.close()
+        }
+    }
+
+    /** What autoplay queued goes over as autoplay's: it was taken for songs chosen by hand. */
+    @Test fun autoplaysSongsStayAutoplays() = linkedPlaying(71, "Chosen") { a, b, pa, pb, _, kb ->
+        pa.queue = listOf(Row("By Hand", "Someone"), Row("Found", "Someone", auto = true), Row("Found Too", "Else", auto = true))
+        waitFor("B sees the queue") { b.playing()?.queue?.map { it.auto } == listOf(false, true, true) }
+        a.handTo(kb.me)
+        waitFor("B plays it") { pb.row?.title == "Chosen" && pb.playing }
+        assertEquals(listOf("By Hand" to false, "Found" to true, "Found Too" to true), pb.queue.map { it.title to it.auto })
+    }
+
+    /** A pause and the play after it (a seek loading) are each said at once: the words elsewhere wait for them. */
+    @Test fun playingAgainIsSaidAtOnce() = linkedPlaying(81, "Sought") { _, b, pa, _, _, _ ->
+        Thread.sleep(600)
+        for (n in 1..3) {
+            pa.playing = false
+            waitFor("B hears the pause") { b.playing()?.playing == false }
+            val t = mono()
+            pa.playing = true
+            while (b.playing()?.playing != true && mono() - t < 2) Thread.sleep(5)
+            assertTrue(mono() - t < 0.25, "after %.2f s".format(mono() - t))
+            Thread.sleep(300)
+        }
+    }
+
+    @Test fun aHandOffThatNeverPlaysComesBack() = linkedPlaying(41, "Handed Away") { a, _, pa, pb, ka, kb ->
+        // B answers the hand-off but its player can't start the song: nothing plays anywhere.
+        pb.dead = true
+        a.handTo(kb.me)
+        waitFor("B took it") { "rows=Handed Away" in pb.did && "pause" in pa.did }
+        assertFalse(pa.playing)
+        Thread.sleep(4000)
+        assertFalse(pa.playing, "came back before B had its chance")
+        // LAND_SURE after the hand-off with B never heard playing: A plays it on.
+        waitFor("A plays again", 12.0) { pa.playing && a.active == ka.me }
+        assertTrue(pa.did.any { it.startsWith("toast:Nothing played on") })
+    }
+
+    @Test fun aLostDeviceHandsTheSongBack() = linkedPlaying(51, "Carried On") { a, b, pa, pb, ka, kb ->
+        a.handTo(kb.me)
+        waitFor("B plays it") { pb.row?.title == "Carried On" && pb.playing && a.active == kb.me }
+        waitFor("B at the handed place") { pb.did.any { it.startsWith("seek=") } }
+        pb.pos = 70.0
+        Thread.sleep(1500)
+        // B goes (its app closed, the link dropped) while it plays: after LOST_GRACE the song plays here, near B's place.
+        b.stop()
+        waitFor("A plays it on", 12.0) { "rows=Carried On" in pa.did && a.active == ka.me }
+        assertTrue(pa.did.any { it.startsWith("toast:Lost ") })
+        waitFor("A seeked to B's place") { pa.did.any { it.startsWith("seek=") && it.removePrefix("seek=").toDouble() > 65 } }
+    }
+
+    @Test fun aPausedLostDeviceIsLeftAlone() = linkedPlaying(61, "Left Paused") { a, b, pa, pb, ka, kb ->
+        a.handTo(kb.me)
+        waitFor("B plays it") { pb.playing && a.playing()?.playing == true }
+        pb.playing = false
+        waitFor("A sees B paused") { a.playing()?.playing == false }
+        b.stop()
+        Thread.sleep(8000)
+        assertFalse(pa.playing, "a song paused on purpose started again here")
+        assertFalse("rows=Left Paused" in pa.did)
+    }
+
     @Test fun shortPauseIsNotIdle() {
         val lo = InetAddress.getLoopbackAddress()
         val http = OkHttpClient()
@@ -241,7 +391,66 @@ class SessionTest {
         try {
             Thread.sleep(4000)
             assertTrue(a.deviceList().size == 1 && b.deviceList().size == 1)
+            // Each says why: a device here beacons under another code.
+            assertEquals(1, a.otherDevices())
+            assertEquals(1, b.otherDevices())
         } finally { a.close(); b.close() }
+    }
+
+    /**
+     * 2026-12-18: the phone and the PC sat on two keys and never saw each other -- one had
+     * joined another code while the other was off, and missed the `key` handover. The one
+     * on the new key now hands it to a paired device it hears on its old one.
+     */
+    @Test fun aDeviceLeftOnAnOldKeyIsBroughtAlong() {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val ka = Mem("aaaa000000000031", "A"); val kb = Mem("bbbb000000000032", "B")
+        val a = Session(ka, Player("A"), http, broadcasts = { emptyList() }, port = 45331,
+            hints = listOf(InetSocketAddress(lo, 45332)))
+        val b = Session(kb, Player("B"), http, broadcasts = { emptyList() }, port = 45332,
+            hints = listOf(InetSocketAddress(lo, 45331)))
+        val first = a.newKey()
+        assertTrue(b.useCode(first))
+        try {
+            waitFor("linked") { a.deviceList().any { it.online && !it.here } && b.deviceList().any { it.online && !it.here } }
+            b.stop()                                             // B is off...
+            assertTrue(a.useCode(Code.of(Code.fresh())))         // ...while A joins another group
+            assertEquals(1, ka.old.size)
+            assertNotEquals(a.code(), b.code())
+            b.start()                                            // B is back, on the old key
+            waitFor("B on A's new key", 15.0) { b.code() == a.code() }
+            waitFor("linked again", 10.0) { a.deviceList().any { it.online && it.d == kb.me } && b.deviceList().any { it.online && it.d == ka.me } }
+            assertEquals(0, a.otherDevices())
+        } finally { a.close(); b.close() }
+    }
+
+    @Test fun aNewCodeLeavesTheOthersBehind() {
+        val lo = InetAddress.getLoopbackAddress()
+        val http = OkHttpClient()
+        val ka = Mem("aaaa000000000041", "A"); val kb = Mem("bbbb000000000042", "B")
+        val a = Session(ka, Player("A"), http, broadcasts = { emptyList() }, port = 45341 + 100,
+            hints = listOf(InetSocketAddress(lo, 45442)))
+        val b = Session(kb, Player("B"), http, broadcasts = { emptyList() }, port = 45442,
+            hints = listOf(InetSocketAddress(lo, 45441)))
+        assertTrue(b.useCode(a.newKey()))
+        try {
+            waitFor("linked") { a.deviceList().any { it.online && !it.here } }
+            b.stop()
+            a.newKey()                                           // on purpose: nobody comes along
+            assertTrue(ka.old.isEmpty())
+            b.start()
+            Thread.sleep(5000)
+            assertNotEquals(a.code(), b.code())
+        } finally { a.close(); b.close() }
+    }
+
+    /** The PC's `offs`, as its own pack_text made it (a key with a non-number dropped). */
+    @Test fun offsetsAsThePcSendsThem() {
+        val got = Session.offsetsOf("eNqrVjIp9Qk1y/B1zvL1NDf1NXQ0KvEODXRWsjLQMzLVUTK3yKiorHCz8CjxcDU2jMzzCM43T092CC7ITK5U8KksykwuVji0XSE5Pze3NC+zpFKhRsE3MSVVIalSIT1ZyUrXQM9QR6lCyUopKTFFqRYAXuUifQ==")
+        assertEquals(mapOf("4uLU6hMCjMI75M1A2tKUQC" to 0.25,
+            "78hxyxF8HtHE31YnHSo7gc@Spicy Lyrics · community | Made by gc" to -0.1), got)
+        assertNull(Session.offsetsOf("not packed"))
     }
 
     @Test fun packRoundTrip() {

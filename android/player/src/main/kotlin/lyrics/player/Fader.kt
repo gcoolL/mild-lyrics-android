@@ -1,5 +1,6 @@
 package lyrics.player
 
+import lyrics.document.writeWhole
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
@@ -126,8 +127,20 @@ object Edges {
     // ---- read once, kept -------------------------------------------------
 
     private val pool = Executors.newSingleThreadExecutor { r -> Thread(r, "mild-fades").apply { isDaemon = true } }
-    private val known = HashMap<String, Ends?>()
+    /** A song's sound as it is kept here: what its ends are filed under, and how to get at it. */
+    class Sound(val key: String, val uri: Uri? = null, val copy: ((File) -> Unit)? = null)
+
+    /** What was read of one sound: its ends, or null and when that failed. */
+    private class Read(val ends: Ends?, val at: Long = 0L)
+
+    private val known = HashMap<String, Read>()
     private val asked = HashSet<String>()
+    private val sounds = HashMap<String, Sound>()
+    private val looked = HashMap<String, Long>()
+    /** A sound that could not be read is tried again after this (ms). */
+    private const val RETRY_MS = 600_000L
+    /** A song with no sound here yet (still streaming in) is looked for again after this (ms). */
+    private const val LOOK_MS = 3_000L
     private var file: File? = null
 
     private fun load(ctx: Context) {
@@ -136,33 +149,57 @@ object Edges {
         runCatching {
             val o = JSONObject(file!!.readText())
             for (k in o.keys()) o.optJSONObject(k)?.let {
-                known[k] = if (it.has("out")) Ends(it.getDouble("out"), it.getDouble("trim"), it.getDouble("in"), it.getDouble("skip")) else null
+                known[k] = if (it.has("out")) Read(Ends(it.getDouble("out"), it.getDouble("trim"), it.getDouble("in"), it.getDouble("skip")))
+                           else Read(null, it.optLong("t"))
             }
         }
     }
 
-    /** A local file's ends, or null while they are read (or cannot be: a stream). */
+    /**
+     * The ends of the queued song [id], or null while they are read or cannot be. [find] says what
+     * it plays from here, its file or its kept copy; a song still streaming in has neither yet.
+     */
     @Synchronized
-    fun get(ctx: Context, uri: Uri?): Ends? {
-        if (uri == null || (uri.scheme != "content" && uri.scheme != "file")) return null
+    fun get(ctx: Context, id: String, find: () -> Sound?): Ends? {
         load(ctx)
-        val k = uri.toString()
-        if (known.containsKey(k)) return known[k]
-        if (!asked.add(k)) return null
+        val now = System.currentTimeMillis()
+        val sound = sounds[id]
+        if (sound == null) {
+            if (now - (looked[id] ?: 0L) < LOOK_MS) return null
+            if (looked.size > 200) looked.clear()
+            looked[id] = now
+            pool.execute {
+                val got = runCatching(find).getOrNull() ?: return@execute
+                synchronized(this) { if (sounds.size > 200) sounds.clear(); sounds[id] = got }
+            }
+            return null
+        }
+        known[sound.key]?.let { if (it.ends != null || now - it.at < RETRY_MS) return it.ends }
+        if (!asked.add(sound.key)) return null
         val app = ctx.applicationContext
         pool.execute {
-            val got = runCatching { read(app, uri) }.getOrNull()
+            val got = runCatching { read(app, sound) }.getOrNull()
             synchronized(this) {
-                known[k] = got
+                asked.remove(sound.key)
+                // Looked for again as well: what it plays from may have changed since.
+                if (got == null) sounds.remove(id)
+                known[sound.key] = Read(got, System.currentTimeMillis())
                 runCatching {
                     val o = JSONObject()
-                    for ((key, e) in known) o.put(key, if (e == null) JSONObject() else
-                        JSONObject().put("out", e.out).put("trim", e.trim).put("in", e.into).put("skip", e.skip))
-                    file?.writeText(o.toString())
+                    for ((key, r) in known) o.put(key, r.ends.let { e -> if (e == null) JSONObject().put("t", r.at) else
+                        JSONObject().put("out", e.out).put("trim", e.trim).put("in", e.into).put("skip", e.skip) })
+                    file?.writeWhole(o.toString())
                 }
             }
         }
         return null
+    }
+
+    private fun read(ctx: Context, sound: Sound): Ends? {
+        sound.uri?.let { return read(ctx, it) }
+        val copy = sound.copy ?: return null
+        val tmp = File(ctx.cacheDir, "fade-read.tmp")
+        return try { copy(tmp); read(ctx, Uri.fromFile(tmp)) } finally { tmp.delete() }
     }
 
     /** [secs] from [from] as RMS at 8 kHz (loudness only), binned as it decodes. */
@@ -213,7 +250,10 @@ object Edges {
  * all see an ordinary change of song. Equal-power volumes, stepped every
  * 30 ms; a seek, a pause or a skip during the blend drops it.
  */
-class Fader(private val ctx: Context, private val main: ExoPlayer, private val makeTail: () -> ExoPlayer) {
+class Fader(private val ctx: Context, private val main: ExoPlayer,
+            /** What a queued song plays from on this phone, for [Edges]; asked on a worker. */
+            private val soundOf: (String, Uri?) -> Edges.Sound?,
+            private val makeTail: () -> ExoPlayer) {
     private val prefs = ctx.getSharedPreferences("mild-settings", Context.MODE_PRIVATE)
     private val ui = Handler(Looper.getMainLooper())
     private var tail: ExoPlayer? = null
@@ -275,6 +315,11 @@ class Fader(private val ctx: Context, private val main: ExoPlayer, private val m
     /** Only when it changes: every set reaches the session and its controllers. */
     private fun setMain(v: Float) { if (Math.abs(main.volume - v) > 0.002f) main.volume = v }
 
+    private fun endsOf(item: MediaItem): Edges.Ends? {
+        val uri = item.localConfiguration?.uri
+        return Edges.get(ctx, item.mediaId) { soundOf(item.mediaId, uri) }
+    }
+
     private fun lenFixed(f: String): Double? = f.removeSuffix(" s").toDoubleOrNull()
 
     private fun step() {
@@ -302,8 +347,7 @@ class Fader(private val ctx: Context, private val main: ExoPlayer, private val m
         val pos = main.currentPosition / 1000.0
         val cur = main.currentMediaItem ?: return
         val next = main.getMediaItemAt(main.nextMediaItemIndex)
-        val (len, trim, why) = if (f == "smart") Edges.pick(Edges.get(ctx, cur.localConfiguration?.uri),
-                                                             Edges.get(ctx, next.localConfiguration?.uri))
+        val (len, trim, why) = if (f == "smart") Edges.pick(endsOf(cur), endsOf(next))
                                else Triple(lenFixed(f) ?: return, 0.0, "")
         val endAt = dur / 1000.0 - trim
         val at = endAt - len
@@ -315,12 +359,13 @@ class Fader(private val ctx: Context, private val main: ExoPlayer, private val m
             tail = makeTail().apply {
                 setMediaItem(cur, (at * 1000).toLong())
                 volume = 0f
+                playbackParameters = main.playbackParameters
                 prepare()
                 playWhenReady = false
             }
             tailFor = cur.mediaId
         }
-        if (pos >= at) begin(len, why, if (f == "smart") Edges.leadIn(Edges.get(ctx, next.localConfiguration?.uri)) else 0.0)
+        if (pos >= at) begin(len, why, if (f == "smart") Edges.leadIn(endsOf(next)) else 0.0)
     }
 
     private fun begin(len: Double, why: String, leadIn: Double) {

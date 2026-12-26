@@ -90,6 +90,8 @@ object Strip {
     /** Of the screen's width: the most a line may take. */
     private const val WIDE = 0.9f
     private const val MOVE_MS = 320
+    /** How opaque the words' window is: the most Android lets a touch through. */
+    private const val SEEN = 0.8f
     /** The sung line's words still to come, and the next line: on the dark box the sung line's at 0.5 read
      *  greyer than the next line's 0.6 under it. Now the sung line is the brighter, as YouTube's caption grey. */
     private const val UNSUNG_A = 0.72f
@@ -131,7 +133,7 @@ object Strip {
         fun params() = WindowManager.LayoutParams(1, 1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             BASE_FLAGS or NO_TOUCH, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START }
         /** The words' window: fixed in size, no touch but the menu's, 0.8 opaque so touches go through it. */
-        val p = params().apply { alpha = 0.8f }
+        val p = params().apply { alpha = SEEN }
         /** The touch window over the words. */
         val tp = params()
         val owner = Owner()
@@ -161,10 +163,10 @@ object Strip {
             }
         }
 
-        /** The words' window takes touches only while the menu is open. */
+        /** The words' window takes touches only while the menu is open; nothing has to go through it then, so it is solid. */
         fun syncMenu() {
             val f = if (menu.value) BASE_FLAGS else BASE_FLAGS or NO_TOUCH
-            if (f != p.flags) { p.flags = f; update(v, p) }
+            if (f != p.flags) { p.flags = f; p.alpha = if (menu.value) 1f else SEEN; update(v, p) }
             syncTouch()
         }
     }
@@ -176,7 +178,7 @@ object Strip {
         fun sp(x: Float) = android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, x, dm)
         fun dp(x: Float) = android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_DIP, x, dm)
         val rows = LEAD_SP * k * 1.4f * 3 + LEAD_SP * k * ADLIB * 1.4f * 2 + NEXT_SP * k * 1.4f * 2 + LEAD_SP * k * 0.6f
-        return (sp(rows) + dp(56f)).toInt()
+        return (sp(rows) + dp(100f)).toInt()
     }
 
     private fun attach(ctx: Context, set: Settings, want: String) {
@@ -188,7 +190,6 @@ object Strip {
             setViewTreeSavedStateRegistryOwner(w.owner)
             setContent {
                 Words(ctx, set, w,
-                    onPlace = { at -> set.stripXy = ""; set.stripAt = at; main.post { refresh(ctx) } },
                     onSize = { s -> set.stripSize = s; main.post { refresh(ctx) } },
                     onLock = { set.stripLock = true; main.post { refresh(ctx) } },
                     onHide = { set.strip = false; main.post { refresh(ctx) } })
@@ -317,7 +318,7 @@ object Strip {
 
     @Composable
     private fun Words(ctx: Context, set: Settings, w: Win,
-                      onPlace: (String) -> Unit, onSize: (String) -> Unit, onLock: () -> Unit, onHide: () -> Unit) {
+                      onSize: (String) -> Unit, onLock: () -> Unit, onHide: () -> Unit) {
         val f = remember { Follow.get(ctx) }
         var reading by remember { mutableStateOf<Reading?>(null) }
         var held by remember { mutableStateOf<Lyrics.Held?>(null) }
@@ -351,10 +352,15 @@ object Strip {
         val offsets = remember { Offsets(ctx) }
         val key = remember(reading?.meta?.title, reading?.meta?.artist) { songKey(reading?.meta?.title ?: "", reading?.meta?.artist ?: "") }
         val outDelay = if (reading?.outHere == true) lyrics.media.OutDelay.delay() else 0.0
-        val at = pos - (set.offset + offsets.extra(key)) - outDelay
+        val at = pos - (set.offset + offsets.extra(key, held)) - outDelay
         val k = SIZES[set.stripSize] ?: 1f
         var menu by w.menu
-        LaunchedEffect(menu) { w.syncMenu(); if (menu) { delay(6000); menu = false } }
+        // Each press in the menu keeps it open for another six seconds.
+        var pressed by remember { mutableIntStateOf(0) }
+        LaunchedEffect(menu, pressed) { w.syncMenu(); if (menu) { delay(6000); menu = false } }
+        // The sung words' colour, as the lyrics page has it; the cover is only read where one is wanted.
+        val tinted = set.sungColor != "white" || set.duetColor != "off"
+        val palette = if (tinted) rememberCover(reading, 200, f.nowPlaying).palette else lyrics.viewer.FALLBACK_PALETTE
 
         var cur = -1
         for (i in leads.indices) { if ((leads[i].start ?: 0.0) <= at) cur = i else break }
@@ -403,7 +409,7 @@ object Strip {
                        val r = c.boundsInWindow()
                        if (r != w.words) { w.words = r; w.syncTouch() }
                    }
-                   .then(if (menu) Modifier.clip(RoundedCornerShape(14.dp)).background(Color(0x99000000)) else Modifier)
+                   .then(if (menu) Modifier.clip(RoundedCornerShape(14.dp)).background(Color(0xF0101015)) else Modifier)
                    .padding(horizontal = (LEAD_SP * k * 0.5f).dp, vertical = (LEAD_SP * k * 0.3f).dp)) {
             if (captions) {
                 val cs = cues.orEmpty()
@@ -421,29 +427,38 @@ object Strip {
                         (slideOutVertically(tween(MOVE_MS)) { -it / 2 } + fadeOut(tween(MOVE_MS))))
                         .using(androidx.compose.animation.SizeTransform(clip = true) { _, _ -> tween(MOVE_MS) })
                 }) { i ->
+                // The line going out is still drawn with its own index while it slides away: when the song
+                // changed under it, the old song's line 58 was looked up in the new song's 33 and the app stopped.
+                val line = leads.getOrNull(i) ?: return@AnimatedContent
                 Column(horizontalAlignment = Alignment.CenterHorizontally,
                        modifier = Modifier.padding(horizontal = (LEAD_SP * k * 0.5f).dp, vertical = (LEAD_SP * k * 0.18f).dp)) {
                     // The room inside the strip's and the box's side padding, not the strip's whole width:
                     // a long line made to the whole width ran past both edges.
                     val room = maxW - (LEAD_SP * k * 2).dp
-                    Sung(leads[i], at, LEAD_SP * k, family, room)
-                    for (b in bgs[leads[i]].orEmpty().take(2))
-                        Sung(b, at, LEAD_SP * k * ADLIB, family, room, FontWeight.Bold, 0.9f, UNSUNG_A * 0.85f)
+                    val ink = lyrics.viewer.sungOf(palette, set.sungColor, set.duetColor, line.opposite)
+                    Sung(line, at, LEAD_SP * k, family, room, ink = ink)
+                    for (b in bgs[line].orEmpty().take(2))
+                        Sung(b, at, LEAD_SP * k * ADLIB, family, room, FontWeight.Bold, 0.9f, UNSUNG_A * 0.85f, ink)
                     val next = leads.getOrNull(i + 1)
                     Text(next?.text ?: "", textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                          style = TextStyle(fontSize = (NEXT_SP * k).sp, fontWeight = FontWeight.Bold, fontFamily = family,
                                            color = Color.White.copy(alpha = NEXT_A)))
                 }
             }
-            if (menu) Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Pill("Click through") { menu = false; onLock() }
-                Pill(if (set.stripAt == "top" && set.stripXy.isEmpty()) "To the bottom" else if (set.stripXy.isEmpty()) "To the top" else "Back to the ${set.stripAt}") {
-                    menu = false
-                    onPlace(if (set.stripXy.isNotEmpty()) set.stripAt else if (set.stripAt == "top") "bottom" else "top")
+            if (menu) {
+                Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val on = if (captions) v?.pkg else null
+                    val goes = captions || playing
+                    Key(Icons.prev, "Previous") { pressed++; press(f, on, "previous") }
+                    Key(if (goes) Icons.pause else Icons.play, if (goes) "Pause" else "Play") { pressed++; press(f, on, "toggle") }
+                    Key(Icons.next, "Next") { pressed++; press(f, on, "next") }
                 }
-                val sizes = SIZES.keys.toList()
-                Pill(set.stripSize.replaceFirstChar(Char::uppercase)) { onSize(sizes[(sizes.indexOf(set.stripSize) + 1) % sizes.size]) }
-                Pill("Hide") { menu = false; onHide() }
+                Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Pill("Click through") { menu = false; onLock() }
+                    val sizes = SIZES.keys.toList()
+                    Pill(set.stripSize.replaceFirstChar(Char::uppercase)) { onSize(sizes[(sizes.indexOf(set.stripSize) + 1) % sizes.size]) }
+                    Pill("Hide") { menu = false; onHide() }
+                }
             }
         }
         }
@@ -508,7 +523,8 @@ object Strip {
      */
     @Composable
     private fun Sung(row: Row, at: Double, size: Float, family: androidx.compose.ui.text.font.FontFamily, maxW: androidx.compose.ui.unit.Dp,
-                     weight: FontWeight = FontWeight.Black, litA: Float = 1f, dimA: Float = UNSUNG_A) {
+                     weight: FontWeight = FontWeight.Black, litA: Float = 1f, dimA: Float = UNSUNG_A,
+                     ink: Color = Color.White) {
         val measurer = rememberTextMeasurer(8)
         val density = LocalDensity.current
         val (text, marks) = remember(row) { lineOf(row) }
@@ -549,7 +565,7 @@ object Strip {
         val fills = (0 until layout.lineCount).map { filledOn(it) }
         val sizeDp = with(density) { androidx.compose.ui.unit.DpSize(layout.size.width.toDp(), layout.size.height.toDp()) }
         Canvas(Modifier.size(sizeDp)) {
-            val lit = Color.White.copy(alpha = litA); val dim = Color.White.copy(alpha = dimA)
+            val lit = ink.copy(alpha = litA); val dim = Color.White.copy(alpha = dimA)
             val cw = layout.size.width.toFloat(); val ch = layout.size.height.toFloat()
             val last = layout.lineCount - 1
             for (n in 0..last) {
@@ -571,6 +587,28 @@ object Strip {
                 drawText(layout, brush = brush, alpha = 1f)
                 drawContext.canvas.restore()
             }
+        }
+    }
+
+    /** Play/pause, next or previous: the video's own player while its captions show, else the followed one. */
+    private fun press(f: Follow, video: String?, what: String) {
+        val c = video?.let { p -> runCatching { f.nowPlaying.sessions() }.getOrNull()?.firstOrNull { it.packageName == p } }
+        if (c == null) { when (what) { "next" -> f.nowPlaying.next(); "previous" -> f.nowPlaying.previous(); else -> f.nowPlaying.toggle() }; return }
+        runCatching {
+            val t = c.transportControls
+            when (what) {
+                "next" -> t.skipToNext()
+                "previous" -> t.skipToPrevious()
+                else -> if (c.playbackState?.state == android.media.session.PlaybackState.STATE_PLAYING) t.pause() else t.play()
+            }
+        }
+    }
+
+    @Composable
+    private fun Key(icon: androidx.compose.ui.graphics.vector.ImageVector, said: String, onClick: () -> Unit) {
+        Box(Modifier.size(40.dp, 32.dp).clip(RoundedCornerShape(12.dp)).background(Color(0x33FFFFFF)).clickable(onClick = onClick),
+            contentAlignment = Alignment.Center) {
+            androidx.compose.material3.Icon(icon, said, tint = Color.White, modifier = Modifier.size(15.dp))
         }
     }
 

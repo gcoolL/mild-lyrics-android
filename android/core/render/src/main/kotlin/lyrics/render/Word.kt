@@ -92,10 +92,11 @@ class Word(v: View) : Pinned(v) {
             // Nothing to take apart -- a line-synced source, or a line the
             // document never cut up. Drawn whole rather than not at all.
             val rows = rowsOf(ln, fmLine, width)
-            val h = rows.size * fmLine.height() * 1.06f
+            val h = blockH(ln, rows, fmLine, width)
             val top = height * 0.46f - h / 2
             drawBlock(c, ln, rows, fmLine, x0, width, top, at, 1.0f, 0.34f)
             mark(cur, top, h, x0, width, v.scroll)
+            creditsHere(c, x0, width, top + h + fmLine.height() * 0.35f, height, at)
             return
         }
 
@@ -127,5 +128,6 @@ class Word(v: View) : Pinned(v) {
             mark(j, y, subH, sx, sw, v.scroll)
             y += subH * 1.15f
         }
+        creditsHere(c, x0, width, y + subH * 0.35f, height, at)
     }
 }

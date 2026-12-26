@@ -8,7 +8,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -33,19 +35,34 @@ import lyrics.viewer.Settings
  */
 @Composable
 fun LyricsPanel(set: Settings, offsets: Offsets, songKey: String, start: String,
-                onGestures: () -> Unit, onClose: () -> Unit) {
+                onGestures: () -> Unit, held: Lyrics.Held? = null, onClose: () -> Unit) {
+    // On a TV in a window of its own, as the sheets are: the remote stays in it.
+    if (isTv()) { OwnWindow(onClose) { PanelOver(set, offsets, songKey, start, onGestures, held, onClose) }; return }
     BackHandler(onBack = onClose)
+    PanelOver(set, offsets, songKey, start, onGestures, held, onClose)
+}
+
+@Composable
+private fun PanelOver(set: Settings, offsets: Offsets, songKey: String, start: String,
+                      onGestures: () -> Unit, held: Lyrics.Held?, onClose: () -> Unit) {
     Box(Modifier.fillMaxSize()) {
         // Taps above the panel close it, and go nowhere else: a tap meant to
         // close it must not also seek the song to the line under it.
-        Box(Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() },
+        Box(Modifier.fillMaxSize().noFocus().clickable(interactionSource = remember { MutableInteractionSource() },
                                              indication = null, onClick = onClose))
-        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-            .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)).background(Mild.sheet)
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
-            .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(top = 10.dp, bottom = 18.dp)) {
-            Box(Modifier.align(Alignment.CenterHorizontally).size(36.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(Mild.t(0.25f)))
+        // On its side it stands over the controls, not the words: docked under
+        // them it hid nearly all of what it changes.
+        val side = sideways()
+        Column((if (side) Modifier.align(Alignment.CenterStart).fillMaxHeight()
+                    .clip(RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp))
+                else Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))).background(Mild.sheet)
+            .noFocus().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
+            .then(if (side) Modifier.windowInsetsPadding(edges.only(WindowInsetsSides.Start + WindowInsetsSides.Vertical))
+                    .width(344.dp).verticalScroll(rememberScrollState())
+                  else Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+            .padding(top = if (side) 0.dp else 10.dp, bottom = 18.dp)) {
+            if (!side) Box(Modifier.align(Alignment.CenterHorizontally).size(36.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(Mild.t(0.25f)))
             // One panel each, not two halves of one: they are not the same
             // height, and a switch between them jumped the top edge about.
             Row(Modifier.padding(start = 18.dp, end = 12.dp, top = 10.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -53,7 +70,7 @@ fun LyricsPanel(set: Settings, offsets: Offsets, songKey: String, start: String,
                      modifier = Modifier.weight(1f))
                 RoundIcon(Icons.closeBold, "Close", size = 32.dp, glyph = 14.dp, bg = Mild.t(0.10f), onClick = onClose)
             }
-            if (start == "look") Look(set) else Timing(set, offsets, songKey, onGestures)
+            if (start == "look") Look(set) else Timing(set, offsets, songKey, onGestures, held)
         }
     }
 }
@@ -94,15 +111,16 @@ private fun Look(set: Settings) {
 }
 
 @Composable
-private fun Timing(set: Settings, offsets: Offsets, songKey: String, onGestures: () -> Unit) {
+private fun Timing(set: Settings, offsets: Offsets, songKey: String, onGestures: () -> Unit, held: Lyrics.Held?) {
     val haptic = LocalHapticFeedback.current
     @Suppress("UNUSED_EXPRESSION") offsets.version
     var scope by remember { mutableStateOf("song") }
     var undo by remember { mutableStateOf<(() -> Unit)?>(null) }
     var tick by remember { mutableIntStateOf(0) }          // the global offset is not observed; this redraws it
     @Suppress("UNUSED_EXPRESSION") tick
-    val now = when (scope) { "song" -> offsets.song(songKey); "device" -> offsets.device(); else -> set.offset }
-    fun put(v: Float) { when (scope) { "song" -> offsets.setSong(songKey, v); "device" -> offsets.setDevice(v); else -> set.offset = v }; tick++ }
+    @Suppress("UNUSED_EXPRESSION") pcVersion.intValue
+    val now = when (scope) { "song" -> offsets.songNow(songKey, held); "device" -> offsets.device(); else -> set.offset }
+    fun put(v: Float) { when (scope) { "song" -> offsets.setSong(songKey, v, held); "device" -> offsets.setDevice(v); else -> set.offset = v }; tick++ }
     fun nudge(d: Float) {
         val was = now
         put(Math.round((now + d) * 100) / 100f)
@@ -124,7 +142,7 @@ private fun Timing(set: Settings, offsets: Offsets, songKey: String, onGestures:
         }
         Text("Words late? Move them earlier with −. " + when (scope) {
                 "device" -> "Kept for ${offsets.route.name}, whenever it plays."
-                "song" -> "Kept for this song only."
+                "song" -> if (offsets.songFromPc(songKey, held)) "From the PC, for this song." else "Kept for this song only."
                 else -> "Applies to every song." },
              color = Mild.t(0.55f), fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

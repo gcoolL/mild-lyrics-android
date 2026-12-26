@@ -3,12 +3,13 @@ package lyrics.edit
 import lyrics.document.isHead
 import lyrics.document.isTail
 import lyrics.document.peel
-import lyrics.document.syllabify
+import lyrics.document.sungSplit
 
 /**
  * Cutting a word into the pieces a singer sings it in -- `editor/syllables.py`.
  *
- * Only the `sung` rule comes across: the desktop's second method is Liang
+ * Only the `sung` rule comes across ([sungSplit], with its Dutch rules): the
+ * desktop's Learned rule needs its trained model, and its third method is Liang
  * hyphenation through pyphen, which has no JVM twin worth its dictionary
  * weight, and the sung rule agrees with hand splits more often anyway (86%
  * against 78%, by the desktop's own measurement).
@@ -62,17 +63,18 @@ data class Splits(
 
     fun forget(word: String): Splits = copy(first = first - key(word), also = also - key(word))
 
-    /** `word` in pieces. Always rejoins; never fewer than one piece. */
-    fun split(word: String): List<String> {
+    /** `word` in pieces, for a song in [lang]. Always rejoins; never fewer than one piece. */
+    fun split(word: String, japanese: Boolean = false, lang: String = ""): List<String> {
         if (word.isBlank()) return listOf(word)
         overrideFor(word)?.let { return it }
-        if (word.none { it.code < 128 && it.isLetter() }) return listOf(word)
-        if (word.any { it.isWhitespace() || it == '​' }) return splitRun(word)
-        return syllabify(word)
+        scriptSplit(word, japanese) { w, ja -> split(w, ja, lang) }?.let { return it }
+        if (word.none { it.isLetter() }) return listOf(word)
+        if (word.any { it.isWhitespace() || it == '​' }) return splitRun(word, japanese, lang)
+        return sungSplit(word, lang)
     }
 
     /** A piece holding more than one word: cut at the words, then by the rule. */
-    private fun splitRun(word: String): List<String> {
+    private fun splitRun(word: String, japanese: Boolean, lang: String): List<String> {
         val out = mutableListOf<String>()
         for (chunk in chunks(word)) {
             val gap = chunk.isBlank() || chunk == "​"
@@ -88,7 +90,7 @@ data class Splits(
                 out[out.size - 1] += chunk
                 continue
             }
-            val got = split(chunk)
+            val got = split(chunk, japanese, lang)
             val prev = out.lastOrNull()
             if (prev != null && (prev.isBlank() || prev == "​" || isHead(prev.trimEnd()))) {
                 out[out.size - 1] += got[0]

@@ -16,6 +16,26 @@ import lyrics.document.payload
  * between them -- and they read exactly like the ones the relay used to make.
  */
 
+/** Marks that open what follows them (`OPENS`). */
+internal const val OPENS = "\u00ab\u201c\u00bf\u00a1([{\"'\u2018"
+
+/**
+ * Punctuation alone is not a word: an opening mark goes onto the word after
+ * it, any other onto the one in front of it, the way the donor wrote it.
+ */
+internal fun joinMarks(parts: List<String>): List<String> {
+    val joined = mutableListOf<String>()
+    var opened = ""
+    for (piece in parts) {
+        val worded = piece.any { it.isLetterOrDigit() }
+        if (!worded && piece.trim().all { it in OPENS }) opened += piece
+        else if (opened.isNotEmpty() || joined.isEmpty() || worded) { joined.add(opened + piece); opened = "" }
+        else joined[joined.size - 1] = joined.last() + piece
+    }
+    if (opened.isNotEmpty()) { if (joined.isEmpty()) joined.add(opened) else joined[joined.size - 1] = joined.last() + opened }
+    return joined
+}
+
 private val LUMP_PARTS = Regex("[^\\s​]+[\\s​]*")
 
 /** A number, or null where the field is absent or not one. */
@@ -45,18 +65,13 @@ internal fun unlumpSyls(syls: List<JsonObject>): List<JsonObject> {
         val s = y.numOrNull("StartTime")
         val e = y.numOrNull("EndTime")
         if (parts.size < 2 || s == null || e == null) { out.add(y); continue }
-        // Punctuation that words alone is not a word -- it belongs to the one
-        // in front of it, the way the donor wrote it.
-        val joined = mutableListOf<String>()
-        for (piece in parts) {
-            if (joined.isNotEmpty() && piece.none { it.isLetterOrDigit() })
-                joined[joined.size - 1] = joined.last() + piece
-            else joined.add(piece)
-        }
-        parts = joined
+        parts = joinMarks(parts)
         if (parts.size < 2) { out.add(y); continue }
         val span = maxOf(0.0, e - s)
         val total = parts.sumOf { it.trim().length }.takeIf { it > 0 } ?: 1
+        // The lump's reading is cut where its words are, where it has as many words as they do;
+        // otherwise nobody can tell whose letters are whose, and each word goes without.
+        val said = y.textOf("TransliteratedText").split(Regex("\\s+")).filter { it.isNotEmpty() }
         var at: Double = s
         for ((k, piece) in parts.withIndex()) {
             val body = piece.trimEnd()
@@ -69,6 +84,7 @@ internal fun unlumpSyls(syls: List<JsonObject>): List<JsonObject> {
                 "IsPartOfWord" to JsonPrimitive(
                     if (last) y.flagOf("IsPartOfWord") else piece == body),
                 "Guess" to (if (k > 0) JsonPrimitive(true) else y["Guess"]),
+                "TransliteratedText" to (if ("TransliteratedText" in y && said.size == parts.size) JsonPrimitive(said[k]) else null),
             ))
             at = end
         }

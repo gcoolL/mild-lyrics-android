@@ -23,8 +23,12 @@ class App : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        Sends.start(this)
+        lyrics.document.japaneseReader = lyrics.syllables.DictionaryReader
         // The overlays watch the players from the listener the system keeps bound.
         lyrics.media.MildNotificationListener.onConnected = { ctx, me -> Floating.watch(ctx, me) }
+        // Not only once it is bound: Android does not always bind it again after the app was stopped.
+        android.os.Handler(mainLooper).post { Floating.watch(this) }
         // The player's notification hearts songs in the same Likes the screens show.
         val likes = Likes.get(this)
         lyrics.player.Hearts.source = object : lyrics.player.Hearts.Source {

@@ -52,7 +52,7 @@ fun parseLrc(text: String?, plain: String = ""): JsonObject? {
         for ((i, row) in timed.withIndex()) {
             val (t, body) = row
             if (body.isEmpty()) continue
-            val next = timed.drop(i + 1).firstOrNull()?.first
+            val next = (i + 1 until timed.size).firstOrNull { timed[it].first > t }?.let { timed[it].first }     // the same stamp: sung together
             val end = if (next != null) minOf(next, t + HELD) else t + LAST_LINE
             items.add(buildJsonObject {
                 put("Text", body)

@@ -1,5 +1,6 @@
 package lyrics.app
 
+import lyrics.document.writeWhole
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
@@ -61,7 +62,7 @@ object Upcoming {
                                                               it.optLong("when"), it.optString("url")))
             }
         }
-        if (asked) runCatching { f.writeText(kept.toString()) }
+        if (asked) runCatching { f.writeWhole(kept.toString()) }
         return out.distinctBy { (it.title + it.artist).lowercase() }.sortedBy { it.at }
     }
 

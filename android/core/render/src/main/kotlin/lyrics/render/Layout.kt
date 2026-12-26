@@ -26,9 +26,12 @@ private const val ADVANCE_MEMO = 8192
 data class Frag(val x: Float, val w: Float, val text: String,
                 val piece: Int, val chunk: Int)
 
-/** The same, with this document's times written onto it. */
+/**
+ * The same, with this document's times written onto it, and where it was cut
+ * from: which of the line's syllables, and the character it starts at there.
+ */
 data class Stamped(val x: Float, val w: Float, val text: String,
-                   val start: Double?, val end: Double?)
+                   val start: Double?, val end: Double?, val piece: Int = -1, val from: Int = 0)
 
 /** A wrapped line: its rows, and the character lengths of every split piece. */
 data class Shape(val rows: List<List<Frag>>, val chunks: Map<Int, List<Int>>)
@@ -80,6 +83,14 @@ class Face(val paint: Paint) {
     /** Line height, as the stack spaces its lines by. */
     fun height(): Float = paint.fontMetrics.let { it.descent - it.ascent + it.leading }
 
+    /** How tall a capital is. */
+    val capital: Float by lazy {
+        android.graphics.Rect().also { paint.getTextBounds("H", 0, 1, it) }.height().toFloat()
+    }
+
+    /** How far the letters reach below the baseline, as a positive. */
+    fun descent(): Float = paint.fontMetrics.descent
+
     /** How far the baseline sits below the top of the line, as a positive. */
     fun ascent(): Float = -paint.fontMetrics.ascent
 
@@ -99,13 +110,26 @@ class Face(val paint: Paint) {
  * single unbreakable token and used to run straight off the right edge. Split
  * it per character and interpolate the timings across the pieces.
  */
+internal fun splitToFit(piece: Piece, face: Face, width: Float): List<Piece> = cutToFit(piece, face, width).map { it.first }
+
 /** Where a word too wide for the column may be cut: just after these. */
 internal const val BREAK_AFTER = "-\u2010\u2013\u2014/"
 
-internal fun splitToFit(piece: Piece, face: Face, width: Float): List<Piece> {
+/** Drawn after a word cut between two letters. */
+private const val HYPHEN = "-"
+
+/**
+ * Whether a word cut between these letters is marked with a hyphen: both of an alphabet whose
+ * words are (Latin, Greek, Cyrillic), not CJK or Thai, which break anywhere unmarked.
+ */
+private fun hyphenates(a: Char, b: Char): Boolean =
+    listOf(a, b).all { it.isLetter() && (it < '\u0530' || it in '\u1e00'..'\u1fff') }
+
+/** [splitToFit], each piece with whether a hyphen of ours ends it. */
+private fun cutToFit(piece: Piece, face: Face, width: Float): List<Pair<Piece, Boolean>> {
     val txt = piece.text
-    if (txt.length < 2 || face.advance(txt) <= width) return listOf(piece)
-    val chunks = mutableListOf<String>()
+    if (txt.length < 2 || face.advance(txt) <= width) return listOf(piece to false)
+    val chunks = mutableListOf<Pair<String, Boolean>>()
     var a = 0
     while (a < txt.length) {
         // The longest run from here that fits...
@@ -113,26 +137,51 @@ internal fun splitToFit(piece: Piece, face: Face, width: Float): List<Piece> {
         while (b < txt.length && face.paint.measureText(txt.substring(a, b + 1)) <= width) b++
         // ...ended after its last hyphen or dash where it has one:
         // "Na-na-na-na-na-na-" / "na", not "Na-na-na-na-na-na-n" / "a".
+        var mark = false
         if (b < txt.length) {
             val cut = (b downTo a + 2).firstOrNull { txt[it - 1] in BREAK_AFTER }
             if (cut != null) b = cut
+            else if (hyphenates(txt[b - 1], txt[b])) {
+                // Cut between two letters: "Supercalifragi-" / "listic", not two words.
+                val hy = face.advance(HYPHEN)
+                fun fits(k: Int) = face.paint.measureText(txt.substring(a, k)) + hy <= width
+                var k = b
+                while (k > a + 1 && !fits(k)) k--
+                if (fits(k) && hyphenates(txt[k - 1], txt[k])) { b = k; mark = true }
+            }
         }
-        chunks.add(txt.substring(a, b))
+        chunks.add(txt.substring(a, b) to mark)
         a = b
     }
-    if (chunks.size < 2) return listOf(piece)
+    if (chunks.size < 2) return listOf(piece to false)
     val timed = piece.end > piece.start
-    val out = mutableListOf<Piece>()
+    val out = mutableListOf<Pair<Piece, Boolean>>()
     var t = piece.start
     val total = txt.length
-    for ((i, c) in chunks.withIndex()) {
+    for ((i, one) in chunks.withIndex()) {
+        val (c, mark) = one
         val last = i == chunks.size - 1
         val end = if (last || !timed) piece.end
                   else t + (piece.end - piece.start) * c.length / total
-        out.add(Piece(t, end, c, if (last) piece.part else true))
+        out.add(Piece(t, end, if (mark) c + HYPHEN else c, if (last) piece.part else true) to mark)
         t = end
     }
     return out
+}
+
+/** Marks that may not start a row. */
+private const val NO_LEAD = ",.!?;:)]}\u2019\u201d\u3001\u3002\uff0c\uff0e\uff01\uff1f\uff1b\uff1a\uff09\u300d\u300f\u3011\u3009\u300b"
+
+private fun said(word: List<Triple<Int, Int, Piece>>) = word.joinToString("") { it.third.text }
+
+/** Whether a word opens with a mark that may not start a row. */
+private fun leadsBadly(word: List<Triple<Int, Int, Piece>>): Boolean =
+    said(word).trimStart().firstOrNull()?.let { it in NO_LEAD } == true
+
+/** Whether a word is drawn against the one before without a space: only marks, and not ? ! : ; */
+private fun gluesBack(word: List<Triple<Int, Int, Piece>>): Boolean {
+    val txt = said(word).trim()
+    return leadsBadly(word) && txt[0] !in "?!:;" && txt.none { it.isLetterOrDigit() }
 }
 
 /**
@@ -165,6 +214,9 @@ private fun wrapped(pieces: List<Piece>, face: Face, width: Float,
     val rows = mutableListOf<MutableList<Frag>>(mutableListOf())
     var x = 0f
     val lastWord = words.size - 1
+    val glued = words.indices.map { it < lastWord && gluesBack(words[it + 1]) }
+    // Where the word before this one starts: its row, and its place on it.
+    var before: Pair<Int, Int>? = null
     for ((wi, word0) in words.withIndex()) {
         var word = word0
         var adv: List<Float>? = word.map { face.advance(it.third.text) }
@@ -174,22 +226,33 @@ private fun wrapped(pieces: List<Piece>, face: Face, width: Float,
             // Too wide even alone: cut it, and let the pieces wrap.
             val grown = mutableListOf<Triple<Int, Int, Piece>>()
             for ((i, _c, pc) in word) {
-                val subs = splitToFit(pc, face, width)
-                if (subs.size > 1) chunks[i] = subs.map { it.text.length }
-                subs.forEachIndexed { ci, sub -> grown.add(Triple(i, ci, sub)) }
+                val subs = cutToFit(pc, face, width)
+                // Its letters' count, our hyphen left out: the timing's share.
+                if (subs.size > 1) chunks[i] = subs.map { (sub, mark) -> sub.text.length - (if (mark) 1 else 0) }
+                subs.forEachIndexed { ci, (sub, _) -> grown.add(Triple(i, ci, sub)) }
             }
             word = grown
             adv = null
             atomic = false
         } else if (x + core > width && rows.last().isNotEmpty()) {
+            // A row never starts with a closing mark: the word before comes down with it.
+            var carry = emptyList<Frag>()
+            val at = before
+            if (leadsBadly(word) && at != null && at.first == rows.size - 1 && at.second > 0) {
+                val tail = rows.last().subList(at.second, rows.last().size)
+                carry = tail.toList()
+                tail.clear()
+            }
             rows.add(mutableListOf()); x = 0f
+            for (f in carry) { rows.last().add(f.copy(x = x)); x += f.w }
         }
+        before = rows.size - 1 to rows.last().size
         val lastPiece = word.size - 1
         for ((j, entry) in word.withIndex()) {
             val (i, ci, pc) = entry
             var txt = pc.text
             val w: Float
-            if (j == lastPiece && wi < lastWord) {
+            if (j == lastPiece && wi < lastWord && !glued[wi]) {
                 // The space between two words belongs to the word before it,
                 // so a fill sweeping the word sweeps its gap too.
                 txt += " "
@@ -203,6 +266,8 @@ private fun wrapped(pieces: List<Piece>, face: Face, width: Float,
             x += w
         }
     }
+    if (isRtl(pieces.joinToString("") { it.text }))
+        return Shape(rows.map { rtlRow(it, face, width, align) }, chunks)
     if (align != "left") {
         for (row in rows) {
             if (row.isEmpty()) continue
@@ -243,7 +308,7 @@ fun stampRows(shape: Shape, pieces: List<Piece>): List<List<Stamped>> {
             val got = times[f.piece]
             val (s, e) = if (got == null) pieces[f.piece].start to pieces[f.piece].end
                          else got[f.chunk]
-            Stamped(f.x, f.w, f.text, s, e)
+            Stamped(f.x, f.w, f.text, s, e, f.piece, shape.chunks[f.piece]?.take(f.chunk)?.sum() ?: 0)
         }
     }
 }

@@ -17,6 +17,7 @@ fun toBody(doc: Doc): JsonObject {
     val items = doc.lines.map { ln ->
         buildJsonObject {
             put("Text", ln.text())
+            if (ln.lead.roman.isNotBlank()) put("TransliteratedText", ln.lead.roman.trim())
             if (ln.lead.syls.isNotEmpty()) {
                 put("Lead", groupOut(ln.lead))
             } else if (ln.start != null) {
@@ -48,12 +49,14 @@ private fun groupOut(g: Group): JsonObject = buildJsonObject {
         buildJsonObject {
             put("Text", trim(s.text))
             put("IsPartOfWord", s.part)
+            if (s.roman.isNotBlank()) put("TransliteratedText", trim(s.roman))
             if (s.start != null) {
                 put("StartTime", s.start)
                 put("EndTime", s.end ?: s.start)
             }
         }
     }))
+    if (g.roman.isNotBlank()) put("TransliteratedText", g.roman.trim())
     val (a, b) = g.span()
     if (a != null) {
         put("StartTime", a)

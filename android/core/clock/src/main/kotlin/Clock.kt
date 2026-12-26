@@ -49,6 +49,8 @@ data class Reading(
     /** Another app's session whose sound comes out of THIS phone, where the
      *  output delay is taken off (lyrics.media.OutDelay). */
     val outHere: Boolean = false,
+    /** Song seconds a second: the player's speed. */
+    val rate: Double = 1.0,
 )
 
 data class Meta(
@@ -137,6 +139,10 @@ class Clock(
     private var resumePos = 0.0
     private var resumeLead = 0.0
     private var biasTid: String? = null
+    /** The resume step is still being read (until a seek). */
+    private var measuring = false
+    /** Song seconds a second, as the player last said ([Reading.rate]). */
+    private var rate = 1.0
     private var soughtAt = -1e9
     /** The last seek by hand, until a reading agrees with it: (where, when, which song). */
     private var sought: Triple<Double, Double, String?>? = null
@@ -175,6 +181,7 @@ class Clock(
     private fun step(got: Reading, wantVol: Boolean, pinPause: Boolean) {
         val wasPlaying = status == "Playing"
         val held = raw_
+        val wasRate = rate
         val tid = got.tid
         val status0 = got.status
         val pos = got.pos
@@ -184,7 +191,7 @@ class Clock(
         // A reading taken before the player had moved (a poll in flight, or a player slow to
         // say so) pulled the words back off the tapped line until the next one. Desktop 1.2.4.1.
         sought?.let { (to, wh, sTid) ->
-            val want = if (status0 == "Playing") to + maxOf(0.0, at - wh) else to
+            val want = if (status0 == "Playing") to + maxOf(0.0, at - wh) * got.rate else to
             if (tid != sTid || at - wh > SEEK_GRACE) sought = null
             else if (at < wh || kotlin.math.abs(pos - want) > SEEK_FAR) {
                 this.tid = tid; this.status = status0; this.meta = got.meta
@@ -211,18 +218,19 @@ class Clock(
         val jumped = !resumed && status0 == "Playing" && wasPlaying &&
             tid == posTid && haveAt &&
             at - resumedAt_ > RESUME_SETTLE &&
-            kotlin.math.abs(pos - (raw_ + (at - at_))) > SLEW_MAX
+            kotlin.math.abs(pos - (raw_ + (at - at_) * wasRate)) > SLEW_MAX
 
         if (!resumed && (status0 != "Playing" || tid != biasTid || jumped || seeked)) {
             bias = 0.0
-        } else if (!resumed && haveAt && !unpauseFixed &&
+            measuring = false
+        } else if (!resumed && haveAt && !unpauseFixed && measuring &&
             at - resumedAt_ <= RESUME_MEASURE
         ) {
             val free = resumePos + (at - resumedAt_)
             val want = resumeLead + (pos - free)
-            val read = if (kotlin.math.abs(want) > stepFloor(got) && !engine)
-                within(want, measuredCap(unpauseDelay)) else 0.0
-            bias = read + statedPush(unpauseDelay)
+            // Under the floor it is jitter: the hold stands.
+            if (kotlin.math.abs(want) > stepFloor(got) && !engine)
+                bias = within(want, measuredCap(unpauseDelay)) + statedPush(unpauseDelay)
         }
 
         if (resumed && unpauseFixed) {
@@ -233,6 +241,7 @@ class Clock(
         } else if (resumed) {
             resumeLead = (pos - held) - maxOf(0.0, at - at_)
             resumePos = pos
+            measuring = true
             val read = if (kotlin.math.abs(resumeLead) > stepFloor(got) && !engine)
                 within(resumeLead, measuredCap(unpauseDelay)) else 0.0
             bias = read + statedPush(unpauseDelay)
@@ -258,24 +267,20 @@ class Clock(
 
         if (!stale) {
             val heldBack = pos - bias
-            if (tid == posTid && status0 == "Playing" && wasPlaying && haveAt &&
-                at - resumedAt_ > RESUME_SETTLE
-            ) {
-                val shown = pos_ + (at - at_)
-                val d = heldBack - shown
-                // A disagreement this small is eased out over SLEW_TIME
-                // instead of jumped, which is the difference between the words
-                // drifting into place and the words twitching.
-                if (kotlin.math.abs(d) > 0.0 && kotlin.math.abs(d) <= SLEW_MAX) {
-                    slew = -d
-                    slewAt = at
-                }
-            }
+            // Rebased from the position on screen, whatever is left of the last correction
+            // included: readings come faster than SLEW_TIME, and measured against the bare clock
+            // the rest of each correction was dropped as a step (0.03-0.1 s, desktop 2026-10-26).
+            // A pause, another song, a seek or a resume does not inherit one.
+            val d = if (tid == posTid && status0 == "Playing" && wasPlaying && haveAt && at - resumedAt_ > RESUME_SETTLE)
+                heldBack - carried(at) else 0.0
+            slew = if (kotlin.math.abs(d) <= SLEW_MAX) -d else 0.0
+            slewAt = at
             pos_ = heldBack
             at_ = at
             posTid = tid
             biasTid = tid
             raw_ = pos
+            rate = got.rate
         }
 
         if (status0 == "Playing" || tid != pinned) pinned = null
@@ -322,13 +327,14 @@ class Clock(
     }
 
     /** Where the song is now, carried forward from the last reading. */
-    fun position(): Double = synchronized(lock) {
+    fun position(): Double = synchronized(lock) { carried(now()) }
+
+    private fun carried(t: Double): Double {
         if (status != "Playing") return pos_
-        val t = now()
-        var p = pos_ + (t - at_)
+        var p = pos_ + (t - at_) * rate
         if (slew != 0.0) {
             val k = 1.0 - (t - slewAt) / SLEW_TIME
-            if (k <= 0.0) slew = 0.0 else p += slew * k
+            if (k > 0.0) p += slew * k
         }
         val length = meta.length
         return if (length != 0.0) minOf(p, length) else p
@@ -337,6 +343,8 @@ class Clock(
     /** Silently put a paused player where it says it is. */
     private fun pin(pos: Double) {
         val io = transport ?: return
-        if (pos > PIN_EDGE) runCatching { io.seek(pos) }
+        val length = meta.length
+        if (pos < PIN_EDGE || (length != 0.0 && pos > length - PIN_EDGE)) return
+        runCatching { io.seek(pos) }
     }
 }

@@ -37,16 +37,24 @@ ANDROID = HERE.parent
 # The desktop tree. By default the one this folder sits in; MILD_DESKTOP
 # points elsewhere when the port is checked out on its own, and the newer
 # desktop layout keeps its modules in mild-lyrics/ rather than aligner/.
-ROOT = pathlib.Path(os.environ.get("MILD_DESKTOP") or ANDROID.parent)
+ROOT = pathlib.Path(os.environ.get("MILD_DESKTOP") or next(
+    (p for p in (ANDROID.parent, pathlib.Path.home() / "mild-lyrics") if (p / "mild-lyrics" / "lyric_sources.py").is_file()),
+    ANDROID.parent))
+sys.path.insert(0, str(ROOT / "pylibs"))
 sys.path.insert(0, str(ROOT / "aligner"))
 sys.path.insert(0, str(ROOT / "mild-lyrics"))
 
 sys.path.insert(0, str(ROOT))
 
-import lyric_sources as LS          # noqa: E402
-import spicy_lyrics as SL           # noqa: E402
+import desk                         # noqa: E402
+
+LS = desk.whole("lyric_sources")
+try:
+    SL = desk.whole("lyric_doc")
+except ImportError:                 # the desktop's name for it before December
+    SL = desk.whole("spicy_lyrics")
 import editor.model as M            # noqa: E402  (Qt-free, despite living there)
-import genius_roman as GR           # noqa: E402
+from words import genius_roman as GR           # noqa: E402
 
 # Where each set lands. The module that has to reproduce it owns the file.
 DOCUMENT = ANDROID / "core/document/src/test/resources/goldens"
@@ -215,6 +223,47 @@ def dump_zwsp(limit: int) -> None:
             for t in sorted(seen)]
     _write(DOCUMENT / "zwsp.json", rows)
     _say(f"zwsp: {len(rows)} distinct syllable text(s)")
+
+
+def dump_cuts(limit: int) -> None:
+    """Which language a cached lyric is in, and how its words are cut in it
+    (the sung rule, with none of this desktop's kept corrections)."""
+    import editor.syllables as SY
+    from words import language as LG
+
+    SY.override_for = lambda *_a, **_k: None
+    langs, words, seen = [], {}, set()
+    cache = pathlib.Path.home() / ".cache" / "mild-lyrics" / "sources"
+    for path in sorted(cache.glob("*.json")):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8")).get("doc")
+            items = LS._items(SL.payload(doc or {}))
+            said = " ".join(SL.line_text(i) for i in items[:80] if isinstance(i, dict))
+        except Exception:                                    # noqa: BLE001
+            continue
+        if not said.strip() or said in seen:
+            continue
+        seen.add(said)
+        said = said[:6000]
+        got = LG.guess(said)
+        body = SL.payload(doc) or {}
+        tag = str(body.get("LanguageISO2") or body.get("Language") or "")
+        langs.append({"text": said, "tag": tag, "guess": got,
+                      "checks": {c: LG.check(c, said)[0] for c in {tag, "en", "nl", "ja", "pcm", "und"}}})
+        if got in ("nl", "en"):
+            words.update({(got, w): None for w in said.split() if w.isascii() or got == "nl"})
+    rare = [r for r in langs if r["guess"] != "en"]
+    langs = rare[:500] + [r for r in langs if r["guess"] == "en"][:150]
+    pick = sorted(k for k in words if k[0] == "nl") + [
+        k for k in sorted(words) if k[0] == "en" and any(c.isupper() for c in k[1][1:])]
+    pick += [("en", w) for w in "RedOne iPhone McGrady talkIng DeeJay's LoveGame (RedOne) OK".split()]
+    pick += [("nl", w) for w in "oude liefde zeeën beetje betreft ophouden weglopen Duitsland belangrijk "
+             "effetjes taaltje muntje yoghurt hyena milieu serieus nieuw emigreren probleem ontwaken "
+             "yeah guys weekend huishouden heiligheid be-staat".split()]
+    _write(DOCUMENT / "languages.json", langs)
+    _write(DOCUMENT / "cuts.json", [{"lang": a, "word": w, "pieces": SY.split(w, "sung", a)}
+                                    for a, w in pick if not SY.script(w) and any(c.isalpha() for c in w)])
+    _say(f"cuts: {len(langs)} lyric(s), {len(pick)} word(s)")
 
 
 def dump_lrc(limit: int) -> None:
@@ -1463,6 +1512,30 @@ def dump_layout(limit: int) -> None:
                     "chunks": {str(k): v for k, v in shape[1].items()},
                     "stamped": [[list(f) for f in r] for r in stamped],
                 })
+    # Lines no file of the corpus holds: read from the right, mixed, closing marks as
+    # words of their own, and words cut between two letters.
+    said = ["\u062d\u0628\u064a\u0628\u064a \u064a\u0627 \u0646\u0648\u0631 \u0627\u0644\u0639\u064a\u0646",
+            "\u05e9\u05dc\u05d5\u05dd \u05dc\u05da my old friend \u05d5\u05e2\u05d5\u05d3 \u05d9\u05d5\u05dd",
+            "\u0623\u0646\u0627 love you \u062c\u062f\u0627 , \u062d\u0628\u064a\u0628\u064a !",
+            "hold me , darling ) tonight ? yes", "Supercalifragilistic Na-na-na-na-na-na-na \u0421\u0443\u043f\u0435\u0440\u043a\u0430\u043b\u0438\u0444\u0440\u0430\u0433\u0438"]
+    for n, text in enumerate(said):
+        for cut in (0, 2):                       # whole words, then split after every 2nd letter
+            pieces, t = [], 1.0
+            for word in text.split(" "):
+                parts = [word[k:k + cut] for k in range(0, len(word), cut)] if cut else [word]
+                for k, part in enumerate(parts):
+                    pieces.append((t, t + 0.4, part, k < len(parts) - 1))
+                    t += 0.4
+            for width in (60, 130, 200, 640):
+                for align in ("left", "right", "centre"):
+                    shape = L.wrap_shape(pieces, Ruler(), float(width), align)
+                    rows.append({
+                        "file": "made up", "line": n, "width": width, "align": align,
+                        "pieces": [list(pc) for pc in pieces],
+                        "rows": [[list(f) for f in r] for r in shape[0]],
+                        "chunks": {str(k): v for k, v in shape[1].items()},
+                        "stamped": [[list(f) for f in r] for r in L.stamp_rows(shape, pieces)],
+                    })
     _write(RENDER / "layout.json", rows)
     wrapped = sum(1 for r in rows if len(r["rows"]) > 1)
     cut = sum(1 for r in rows if r["chunks"])
@@ -1488,7 +1561,7 @@ def dump_flow(limit: int) -> None:
     answers compared exactly.
     """
     L = _gui()
-    import renderers as RD
+    RD = desk.whole("renderers")
 
     class Ruler:
         """A QFontMetricsF that measures in characters."""
@@ -1661,9 +1734,10 @@ def dump_flow(limit: int) -> None:
              [(6.0, 0.016, False, 2), (6.0, 0.016, False, 2),
               (6.0, 0.5, False, 2)]),
             ("the focus jumped backwards",
-             [(9.0, 0.016, True, 3), (9.1, 0.016, True, 0),
-              (9.2, 0.016, True, 0), (9.3, 0.016, True, 0),
-              (9.4, 0.016, True, 0)])):
+             # After a frame too long to call a seek: held three frames, then let back.
+             [(9.0, 0.016, True, 3), (0.5, 5.0, True, 0),
+              (0.6, 0.016, True, 0), (0.7, 0.016, True, 0),
+              (0.8, 0.016, True, 0)])):
         win = Amlled(lines)
         am = RD.Amll(win)
         walk = []
@@ -1672,6 +1746,7 @@ def dump_flow(limit: int) -> None:
             win._live = [says]
             sk = am._seeking(pos, took, playing)
             fc = am._focal(pos, len(lines), sk)
+            says = SL.focus_index(lines, pos)       # what _focal itself asks
             walk.append({"pos": pos, "took": took, "playing": playing,
                          "focus": says, "seeking": sk, "focal": fc,
                          "clicked": am._clicked(pos, len(lines)),
@@ -2181,7 +2256,8 @@ def dump_timeline(limit: int) -> None:
             t = round(lo - 2.0 + (hi - lo + 4.0) * n / 60.0, 3)
             asks.append({"at": t,
                          "active": SL.active_indices(lines, t),
-                         "focus": SL.focus_index(lines, t)})
+                         "focus": SL.focus_index(lines, t),
+                         "next": SL.focus_index(lines, t, 0.3, True)})
         # And every line's own edges, which is where an off-by-one lives.
         for ln in lines:
             for t in (ln.get("start"), ln.get("end"), ln.get("sung")):
@@ -2191,7 +2267,8 @@ def dump_timeline(limit: int) -> None:
                     at = round(t + d, 4)
                     asks.append({"at": at,
                                  "active": SL.active_indices(lines, at),
-                                 "focus": SL.focus_index(lines, at)})
+                                 "focus": SL.focus_index(lines, at),
+                                 "next": SL.focus_index(lines, at, 0.3, True)})
         # The parsed document travels WITH its timeline. Sourcing it from the
         # document module's own golden looked tidier and quietly skipped the
         # two files that mattered most: parse_ttml.json does not carry every
@@ -2269,13 +2346,12 @@ def manifest() -> None:
 # the offscreen platform, and only when these sets are asked for.
 
 def _gui():
-    """`lyrics_gui`, with no window and no complaint about having no screen."""
+    """The window's modules, with no window and no complaint about having no screen."""
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     # Port 0 dials nothing: without this an import can push at a running player.
     os.environ.setdefault("MILD_LYRICS_LINK_PORT", "0")
-    import lyrics_gui
-    return lyrics_gui
+    return desk.whole("lyrics_gui")
 
 
 def _reading(tid, status, pos, at, length=240.0, **extra) -> dict:
@@ -2674,7 +2750,7 @@ def dump_ops(limit: int) -> None:
     reads a two-list as (line, voice) and a bare number as a whole line.
     """
     import copy
-    import editor.ops as O
+    O = desk.whole("editor.ops")
     rows = []
     # Capped: every op over every file is half a gigabyte of fixture, and
     # twenty songs already hold every shape the ops branch on.
@@ -2712,6 +2788,7 @@ def dump_ops(limit: int) -> None:
 
 SETS = {
     "live": (dump_live, dump_romanization),
+    "cuts": (dump_cuts,),
     "document": (dump_document, dump_zwsp, dump_lrc,
                  dump_model, dump_words),
     "render": (dump_layout, dump_flow),

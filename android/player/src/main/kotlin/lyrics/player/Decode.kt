@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import java.io.File
 import java.nio.ByteOrder
 import java.nio.ShortBuffer
 import kotlin.math.sqrt
@@ -15,9 +16,9 @@ import kotlin.math.sqrt
  * shared loop for the radio's measuring and the editor's waveform.
  *
  * [sink] is handed (samples, count, sampleRate) per decoded block and answers
- * false to stop early. Returns the sample rate, or 0 when nothing decoded.
+ * false to stop early; [raw], where given, each block as it was decoded and its channels first. Returns the sample rate, or 0 when nothing decoded.
  */
-fun decodeMono(context: Context, uri: Uri, from: Double = 0.0, secs: Double = Double.MAX_VALUE,
+fun decodeMono(context: Context, uri: Uri, from: Double = 0.0, secs: Double = Double.MAX_VALUE, raw: ((ShortBuffer, Int) -> Unit)? = null,
                sink: (FloatArray, Int, Int) -> Boolean): Int {
     val ex = MediaExtractor()
     ex.setDataSource(context, uri, null)
@@ -31,8 +32,8 @@ fun decodeMono(context: Context, uri: Uri, from: Double = 0.0, secs: Double = Do
     }
     val fmt = format ?: run { ex.release(); return 0 }
     ex.selectTrack(track)
-    val rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-    val channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+    var rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+    var channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
     if (from > 0) ex.seekTo((from * 1_000_000).toLong(), MediaExtractor.SEEK_TO_CLOSEST_SYNC)
 
     val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
@@ -61,6 +62,11 @@ fun decodeMono(context: Context, uri: Uri, from: Double = 0.0, secs: Double = Do
             }
             val oi = codec.dequeueOutputBuffer(info, 20_000)
             if (oi < 0) {
+                // What comes out, which is not always what the file said (HE-AAC says half the rate).
+                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) codec.outputFormat.let {
+                    rate = it.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    channels = it.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                }
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                 continue
             }
@@ -68,6 +74,7 @@ fun decodeMono(context: Context, uri: Uri, from: Double = 0.0, secs: Double = Do
             var more = true
             if (buf != null && info.size > 0) {
                 val shorts: ShortBuffer = buf.order(ByteOrder.nativeOrder()).asShortBuffer()
+                raw?.invoke(shorts, channels)
                 val frames = shorts.limit() / channels
                 if (block.size < frames) block = FloatArray(frames)
                 var n = 0
@@ -94,19 +101,27 @@ fun decodeMono(context: Context, uri: Uri, from: Double = 0.0, secs: Double = Do
     return if (have > 0) rate else 0
 }
 
-/** Blocks per second in an [envelope] -- the desktop's `waveform.py` rate. */
+/** Blocks per second in an [Heard.envelope] -- the desktop's `waveform.py` rate. */
 const val ENVELOPE_HZ = 100
 
-/**
- * The whole track as RMS per 10 ms block, peak-normalised to 0..1 -- what the
- * editor's waveform draws. Blocking; call it off the main thread.
- */
-fun envelope(context: Context, uri: Uri): FloatArray {
-    val out = ArrayList<Float>(30_000)
-    var acc = 0.0
-    var count = 0
-    var per = 0
-    decodeMono(context, uri) { buf, n, rate ->
+/** What the editor has of a song's audio. */
+class Heard(
+    /** RMS per 10 ms block, peak-normalised to 0..1: what the strip draws. */
+    val envelope: FloatArray,
+    val beats: Beats.Grid,
+    /** Its samples, to cut a word from; null where there was no room for them. */
+    val sound: SongSound?,
+)
+
+/** The whole track's loudness as [Heard.envelope] has it. Blocking; call it off the main thread. */
+fun envelope(context: Context, uri: Uri): FloatArray = Loud().also { l -> decodeMono(context, uri) { buf, n, rate -> l.add(buf, n, rate); true } }.done()
+
+private class Loud {
+    private val out = ArrayList<Float>(30_000)
+    private var acc = 0.0
+    private var count = 0
+    private var per = 0
+    fun add(buf: FloatArray, n: Int, rate: Int) {
         if (per == 0) per = (rate / ENVELOPE_HZ).coerceAtLeast(1)
         for (i in 0 until n) {
             acc += buf[i] * buf[i]
@@ -115,34 +130,30 @@ fun envelope(context: Context, uri: Uri): FloatArray {
                 acc = 0.0; count = 0
             }
         }
-        true
     }
-    val peak = out.maxOrNull()?.takeIf { it > 0f } ?: return FloatArray(out.size)
-    return FloatArray(out.size) { out[it] / peak }
+    fun done(): FloatArray { val peak = out.maxOrNull()?.takeIf { it > 0f } ?: 1f; return FloatArray(out.size) { out[it] / peak } }
 }
 
-/**
- * A streamed song's audio, downloaded once into [into] for the editor to read
- * -- the desktop's "Fetch audio". Read through the same chunked source the
- * player streams with, so a host that throttles one long read is read the
- * way it allows. Blocking; true when the file is whole.
- */
-@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-fun fetchAudio(context: Context, url: String, into: java.io.File): Boolean {
-    if (into.isFile && into.length() > 0) return true
-    into.parentFile?.mkdirs()
-    val part = java.io.File(into.path + ".part")
-    val src = Chunked(androidx.media3.datasource.DefaultDataSource.Factory(context).createDataSource())
-    return runCatching {
-        src.open(androidx.media3.datasource.DataSpec(Uri.parse(url)))
-        part.outputStream().buffered(1 shl 16).use { out ->
-            val buf = ByteArray(1 shl 16)
-            while (true) {
-                val n = src.read(buf, 0, buf.size)
-                if (n == androidx.media3.common.C.RESULT_END_OF_INPUT) break
-                if (n > 0) out.write(buf, 0, n)
-            }
+/** The whole track in one decode, its samples kept in [keep]. Blocking; call it off the main thread. */
+fun hear(context: Context, uri: Uri, keep: File): Heard {
+    val loud = Loud()
+    val ear = Beats.Ear()
+    var kept = runCatching { keep.outputStream().buffered(1 shl 17) }.getOrNull()
+    var bytes = ByteArray(0)
+    val rate = decodeMono(context, uri, raw = { pcm, channels ->
+        val n = pcm.limit() / channels
+        if (bytes.size < n * 4) bytes = ByteArray(n * 4)
+        for (i in 0 until n) for (c in 0..1) {
+            val v = pcm.get(i * channels + minOf(c, channels - 1)).toInt()
+            bytes[4 * i + 2 * c] = v.toByte(); bytes[4 * i + 2 * c + 1] = (v shr 8).toByte()
         }
-        part.renameTo(into)
-    }.also { runCatching { src.close() } }.getOrElse { part.delete(); false }
+        if (runCatching { kept?.write(bytes, 0, n * 4) }.isFailure) { runCatching { kept?.close() }; kept = null }
+    }) { buf, n, rate ->
+        loud.add(buf, n, rate)
+        ear.add(buf, n, rate)
+        true
+    }
+    val whole = kept != null && rate > 0 && runCatching { kept!!.close() }.isSuccess
+    if (!whole) keep.delete()
+    return Heard(loud.done(), ear.found(), if (whole) SongSound(keep, rate) else null)
 }

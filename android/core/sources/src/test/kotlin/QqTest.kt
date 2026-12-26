@@ -26,6 +26,7 @@ class QqTest {
         for (row in rows) {
             val title = Live.track(row).title
             val tape = Live.Tape(row)
+            qqRested()  // a search that failed on one tape must not rest on the next
             val got = fromQq(Live.track(row), tape)
             val want = row["doc"]
 

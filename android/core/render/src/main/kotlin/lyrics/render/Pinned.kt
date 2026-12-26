@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.Shader
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
@@ -185,6 +186,47 @@ abstract class Pinned(protected val v: View) : Renderer() {
         return if (k > 0) heads[k - 1] else null
     }
 
+    // ---- the credits -----------------------------------------------------
+
+    private var spanKey: Any? = null
+    private var sungFrom: Double? = null
+    private var sungTo: Double? = null
+
+    /** When the document's first word starts and its last one ends; worked out once per document. */
+    private fun span() {
+        val key = System.identityHashCode(v.lines) to v.lines.size
+        if (key == spanKey) return
+        spanKey = key
+        val mine = v.lines.filter { it.credits.isEmpty() && !it.dots }
+        sungFrom = mine.mapNotNull { it.start }.minOrNull()
+        sungTo = mine.flatMap { listOfNotNull(it.start, it.end) }.maxOrNull()
+    }
+
+    /** Whether the credits belong on the screen: once the song is over, or before its first line with them on top. */
+    internal fun creditsDue(pos: Double): Boolean {
+        span()
+        return if (v.creditsTop) sungFrom?.let { pos < it } ?: false else sungTo?.let { pos >= it } ?: false
+    }
+
+    /**
+     * The credit block at [top], this renderer's place for it, once it is due
+     * -- and with Pin credits on, held at the screen's edge until then. Kept
+     * inside the screen, and centred as everything here is.
+     */
+    protected fun creditsHere(c: Canvas, x0: Float, width: Float, top: Float, height: Int, pos: Double) {
+        val due = creditsDue(pos)
+        if (!due && !v.creditsPin) return
+        val ln = v.lines.lastOrNull { it.credits.isNotEmpty() } ?: return
+        val step = v.creditFace().height() * 1.4f
+        val h = step * creditRows(ln.credits, v.creditFace(), width).size
+        val at = when {
+            v.creditsTop -> height * PIN_INSET
+            due -> kotlin.math.min(top, height - h)
+            else -> height * (1f - PIN_INSET) - h
+        }
+        drawCredits(c, v, ln, x0, at + step * 0.7f, width, "center")
+    }
+
     // ---- drawing ---------------------------------------------------------
 
     /** A line's rows at this renderer's own size. */
@@ -229,6 +271,38 @@ abstract class Pinned(protected val v: View) : Renderer() {
     }
 
     private val ink = Paint().apply { isAntiAlias = true }
+    private val haloPaint = Paint().apply { isAntiAlias = true; isFilterBitmap = true }
+
+    /**
+     * Glow: the halo behind the syllable being sung, on the stack's curve, in
+     * the Glow colour (the desktop's `sung_halo`, 2026-12-13). Drawn under the
+     * word's own scale, before its letters, so they sit over the light.
+     */
+    private fun sungHalo(c: Canvas, text: String, fm: Face, px: Float, ry: Float, s: Double, e: Double,
+                         pos: Double, act: Float, lift: Float, glow: Int) {
+        val k = v.glowScale
+        val core = text.trim()
+        if (k <= 0f || act <= 0.01f || core.isEmpty() || pos < s || pos >= e) return
+        val held = ((e - s - 0.18) / 1.1).coerceIn(0.0, 1.0).toFloat()
+        if (held <= 0.02f) return
+        val cache = v.halos ?: return
+        val (radius, strength) = glowOf(core, fm, held)
+        val pm = cache.get(core, fm, radius) ?: return
+        val frac = ((pos - s) / max(1e-6, e - s)).toFloat()
+        val swell = sin(Math.PI * frac).toFloat().pow(0.7f)
+        val shimmer = 0.86f + 0.14f * sin(v.now * 6.5 + s * 4.0).toFloat()
+        val big = 1.0f + 0.38f * swell * strength
+        val pad = radius * 3
+        val gw = pm.width.toFloat()
+        val gh = pm.height.toFloat()
+        val ccx = px + fm.advance(text.takeWhile { it.isWhitespace() }) - pad + gw / 2
+        val ccy = ry - fm.ascent() - pad + gh / 2 - lift
+        haloPaint.alpha = (min(1.0f, act * (0.16f + 0.66f * strength) * swell * shimmer * k) * 255).toInt()
+        haloPaint.colorFilter = android.graphics.PorterDuffColorFilter(glow, android.graphics.PorterDuff.Mode.SRC_IN)
+        c.drawBitmap(pm, android.graphics.Rect(0, 0, pm.width, pm.height),
+            android.graphics.RectF(ccx - gw * big / 2, ccy - gh * big / 2, ccx + gw * big / 2, ccy + gh * big / 2),
+            haloPaint)
+    }
 
     /**
      * One wrapped row of a line, filled to the clock.
@@ -269,6 +343,7 @@ abstract class Pinned(protected val v: View) : Renderer() {
             if (grow != 1.0f) {
                 c.translate(cx, cy); c.scale(grow, grow); c.translate(-cx, -cy)
             }
+            if (s != null && e != null) sungHalo(c, f.text, fm, px, ry, s, e, pos, act, lift, glowInk(v, sung))
             val paint = fm.paint
             paint.shader = null
             paint.color = withAlpha(base, alpha)
@@ -278,10 +353,12 @@ abstract class Pinned(protected val v: View) : Renderer() {
                     paint.shader = null
                     paint.color = withAlpha(sung, act)
                 } else {
-                    val edge = px + f.w * frac
+                    val rtl = rowRtl(row)
+                    val edge = px + f.w * (if (rtl) 1f - frac else frac)
                     val soft = max(0.75f, v.edge * fm.height() * 0.22f)
                     paint.shader = LinearGradient(edge - soft, 0f, edge + soft, 0f,
-                                                  sung, sung and 0x00FFFFFF,
+                                                  if (rtl) sung and 0x00FFFFFF else sung,
+                                                  if (rtl) sung else sung and 0x00FFFFFF,
                                                   Shader.TileMode.CLAMP)
                     paint.color = withAlpha(sung, act)
                 }
@@ -299,12 +376,52 @@ abstract class Pinned(protected val v: View) : Renderer() {
         val sung = v.sungColor(ln)
         val base = v.baseColor(ln)
         val lifts = lineLifts(rows, fm, pos, act)
+        val reads = readsIn(ln, rows, fm, width)
         var ry = top + fm.ascent()
         for ((ri, row) in rows.withIndex()) {
-            drawRow(c, row, x0, ry, fm, pos, act, alpha, sung, base, lifts[ri])
-            ry += fm.height() * 1.06f
+            val gy = ry + (reads?.lead(ri) ?: 0f)
+            reads?.each(ri, x0, gy, fm) { m, x, y, w ->
+                val paint = reads.face.paint
+                val at = readAt(m, reads.face, reads.place)
+                val lift = row.indexOfFirst { at >= it.x && at < it.x + it.w }.let { lifts[ri][it] } ?: 0f
+                paint.shader = null
+                paint.color = withAlpha(base, alpha)
+                c.drawText(m.text, x, y - lift, paint)
+                val s = m.start
+                val e = m.end
+                if (s != null && e != null && pos > s && act > 0f) {
+                    if (pos < e && !snap) {
+                        val edge = x + w * ((pos - s) / max(1e-6, e - s)).toFloat()
+                        val soft = max(0.75f, v.edge * reads.face.height() * 0.22f)
+                        paint.shader = LinearGradient(edge - soft, 0f, edge + soft, 0f, sung, sung and 0x00FFFFFF, Shader.TileMode.CLAMP)
+                    }
+                    paint.color = withAlpha(sung, act)
+                    c.drawText(m.text, x, y - lift, paint)
+                    paint.shader = null
+                }
+            }
+            drawRow(c, row, x0, gy, fm, pos, act, alpha, sung, base, lifts[ri])
+            ry += fm.height() * 1.06f + (reads?.band(ri) ?: 0f)
         }
-        return rows.size * fm.height() * 1.06f
+        return blockH(ln, rows, fm, width)
+    }
+
+    private val readKept = HashMap<Any, Reads?>()
+    private var readOf: List<Line>? = null
+
+    /** A line's readings at this size, kept: the rows are made again every frame. */
+    private fun readsIn(ln: Line, rows: List<List<Stamped>>, fm: Face, width: Float): Reads? {
+        if (!Periodic.reads(v.periodic) && ln.ruby.isEmpty() || ln.dots) return null
+        val key = listOf(System.identityHashCode(ln), fm.paint.textSize, width.toInt(), rows.size, v.periodic, v.rubyFace(false) != null)
+        // As many as the song has lines, at a few sizes each: with fewer, a page that shows them all makes each again every frame.
+        if (readOf !== v.lines || readKept.size > max(64, v.lines.size * 4)) { readKept.clear(); readOf = v.lines }
+        return readKept.getOrPut(key) { readsFor(v, ln, rows, fm, fm.paint.textSize) }
+    }
+
+    /** How tall [drawBlock] will draw a line, its readings included. */
+    protected fun blockH(ln: Line, rows: List<List<Stamped>>, fm: Face, width: Float): Float {
+        val reads = readsIn(ln, rows, fm, width)
+        return rows.size * fm.height() * 1.06f + rows.indices.sumOf { (reads?.band(it) ?: 0f).toDouble() }.toFloat()
     }
 
     /**
@@ -317,7 +434,7 @@ abstract class Pinned(protected val v: View) : Renderer() {
         var h = 0f
         for (j in adlibsOf(of)) {
             if (actOf(j, live) > 0.02f)
-                h += fm.height() * (adlibGap + 1.06f * rowsOf(v.lines[j], fm, width).size)
+                h += fm.height() * adlibGap + blockH(v.lines[j], rowsOf(v.lines[j], fm, width), fm, width)
         }
         return h
     }

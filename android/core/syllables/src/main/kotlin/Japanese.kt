@@ -1,5 +1,6 @@
 package lyrics.syllables
 
+import com.atilika.kuromoji.ipadic.Token
 import com.atilika.kuromoji.ipadic.Tokenizer
 import java.text.Normalizer
 
@@ -81,9 +82,93 @@ fun moraCut(rom: String, cut: Int, low: Int): Int {
     if (cut <= low || cut >= rom.length) return cut
     for (delta in intArrayOf(0, -1, 1, -2, 2)) {
         val i = cut + delta
-        if (i > low && i < rom.length && rom[i - 1].lowercaseChar() in "aeioun") return i
+        if (i > low && i < rom.length && seamOk(rom.lowercase(), i)) return i
     }
     return cut
+}
+
+/**
+ * Whether a syllable may end before `rom[i]`: after a vowel, after an n that is
+ * ん (not before a vowel: ni|ai), or inside a doubled consonant, which goes
+ * hak|ka as がっ|こう does.
+ */
+private fun seamOk(rom: String, i: Int): Boolean {
+    val a = rom[i - 1]
+    val b = rom[i]
+    if (b !in "aeiou" && (rom.getOrNull(i + 1) == b || rom.startsWith("tch", i))) return false
+    if (a in "aeiou") return true
+    if (a == 'n') return b !in "aeiouy'"
+    return a == b || rom.startsWith("tch", i - 1)
+}
+
+private val UNVOICED = mapOf("g" to "k", "z" to "s", "j" to "sh", "d" to "t", "b" to "h", "p" to "h",
+    "f" to "h", "ch" to "sh", "ts" to "s")
+
+/**
+ * X々 read as one sound twice (rara, taka|daka -- the second may be voiced):
+ * what goes before, X's, 々's; or null. [before] letters at least are left for
+ * the pieces in front.
+ */
+private fun kasane(rom: String, before: Int): Triple<String, String, String>? {
+    fun onset(r: String): Pair<String, String> {
+        val head = r.takeWhile { it !in "aeiou" }
+        return (UNVOICED[head] ?: head) to r.substring(head.length)
+    }
+    for (j in rom.length - 1 downTo 1) {
+        val second = onset(rom.substring(j))
+        for (i in j - 1 downTo before) {
+            if ((i > 0 && !seamOk(rom, i)) || !seamOk(rom, j)) continue
+            val first = onset(rom.substring(i, j))
+            if (first.second.isNotEmpty() && first == second)
+                return Triple(rom.substring(0, i), rom.substring(i, j), rom.substring(j))
+        }
+    }
+    return null
+}
+
+/**
+ * The reading of a word with kanji in it, shared out over the pieces it was cut
+ * into. Kana at either end read as themselves (寝転ぶ is ne|koro|bu, not
+ * ne|ko|robu): only the kanji between share what is left.
+ */
+internal fun wordShares(pieces: List<String>, rom: String): List<String> {
+    val kana = pieces.map { if (ALL_KANA.matches(it)) kanaToRomaji(it) else "" }.toMutableList()
+    // A っ the word ends on is the consonant its reading stops at: 始|ま|っ ha|ji|mat.
+    val last = pieces.last()
+    if (last.last() in "っッ" && ALL_KANA.matches(last) && rom.isNotEmpty() && rom.last() !in "aeioun")
+        kana[kana.lastIndex] = kanaToRomaji(last.dropLast(1)) + rom.last()
+    var lo = 0
+    var hi = pieces.size
+    var rest = rom
+    while (hi - lo > 1 && kana[hi - 1].isNotEmpty() && rest.endsWith(kana[hi - 1]) && rest.length > kana[hi - 1].length)
+        rest = rest.dropLast(kana[--hi].length)
+    while (hi - lo > 1 && kana[lo].isNotEmpty() && rest.startsWith(kana[lo]) && rest.length > kana[lo].length)
+        rest = rest.drop(kana[lo++].length)
+    val before = kana.subList(0, lo)
+    val mid = pieces.subList(lo, hi)
+    val after = kana.subList(hi, kana.size)
+
+    if (mid.size in 2..3 && mid.last() == "々" && mid[mid.size - 2][0].let { it in '\u3400'..'\u4dbf' || it in '\u4e00'..'\u9fff' })
+        kasane(rest, mid.size - 2)?.let { (a, b, c) ->
+            if (a.isNotEmpty() == (mid.size == 3)) return before + listOf(a, b, c).filter { it.isNotEmpty() } + after
+        }
+
+    val total = mid.sumOf { it.length }.coerceAtLeast(1)
+    val shares = mutableListOf<String>()
+    var acc = 0
+    var prev = 0
+    for ((j, piece) in mid.withIndex()) {
+        acc += piece.length
+        val left = mid.size - 1 - j
+        var cut = if (left == 0) rest.length else Math.rint(rest.length.toDouble() * acc / total).toInt()
+        cut = moraCut(rest, cut, prev)
+        cut = maxOf(cut, minOf(prev + 1, rest.length - left))
+        if (left > 0) cut = minOf(cut, rest.length - left)
+        cut = cut.coerceIn(prev, rest.length)
+        shares.add(rest.substring(prev, cut))
+        prev = cut
+    }
+    return before + shares + after
 }
 
 /**
@@ -221,18 +306,8 @@ fun lineReadingsOwned(texts: List<String>): Pair<List<String>, List<Int>> {
             if (done) continue
         }
 
-        val total = touched.sumOf { minOf(b, spans[it].second) - maxOf(a, spans[it].first) }
-            .coerceAtLeast(1)
-        var acc = 0
-        var prev = 0
-        for ((j, i) in touched.withIndex()) {
-            acc += minOf(b, spans[i].second) - maxOf(a, spans[i].first)
-            var cut = if (j == touched.size - 1) rom.length
-                      else Math.rint(rom.length.toDouble() * acc / total).toInt()
-            cut = moraCut(rom, cut, prev)
-            out[i] += rom.substring(prev, cut)
-            prev = cut
-        }
+        val pieces = touched.map { src.substring(maxOf(a, spans[it].first) - a, minOf(b, spans[it].second) - a) }
+        for ((i, share) in touched.zip(wordShares(pieces, rom))) out[i] += share
     }
     // A syllable that IS a particle is corrected whatever the segmenter did.
     for (i in cleaned.indices) {
@@ -253,4 +328,61 @@ fun japaneseReading(text: String): String {
         at += seg.src.length
     }
     return out.toString()
+}
+
+private val HAS_KANA = Regex("[\u3040-\u30FF]")
+
+private val SHORT_ENDINGS = setOf("てる", "でる", "ちゃう", "じゃう", "とく", "どく", "ちまう", "じまう", "とる", "たげる")
+
+/**
+ * Whether a morpheme belongs to the word before it, the way a romanised lyric
+ * spaces words: endings on (aruite iru -> aruiteiru), particles apart (machi o
+ * aruku), a copula apart from its noun (ai da). The desktop's `_joins`, asked
+ * of IPADIC's tags where it asks Sudachi's.
+ */
+private fun joins(t: Token, prev: Token): Boolean {
+    val a = t.partOfSpeechLevel1
+    val b = t.partOfSpeechLevel2
+    val was = prev.partOfSpeechLevel1
+    if (was == "接頭詞" || b == "接尾") return true
+    if (a == "助動詞") return !(t.surface.first() in "だでじ" && was == "名詞")
+    if (a == "助詞" && b == "接続助詞") return was != "名詞"
+    // Said short, the ending carries its own て (掬っ|てる, 仕舞っ|ちゃう).
+    return a == "動詞" && b == "非自立" &&
+        (prev.surface == "て" || prev.surface == "で" || t.baseForm in SHORT_ENDINGS)
+}
+
+/** The bundled dictionary, for what is under this module ([lyrics.document.japaneseReader]). Loaded the first time it is asked. */
+object DictionaryReader : lyrics.document.JapaneseReader {
+    override fun words(text: String): List<String> {
+        val out = mutableListOf<StringBuilder>()
+        val tokens = tokenizer.tokenize(canon(text))
+        for ((i, t) in tokens.withIndex())
+            if (i > 0 && joins(t, tokens[i - 1])) out.last().append(t.surface) else out.add(StringBuilder(t.surface))
+        return out.map { it.toString() }
+    }
+
+    override fun pieces(text: String): List<Pair<String, String>> =
+        tokenizer.tokenize(canon(text)).map { t -> t.surface to hiragana(t.reading?.takeIf { it != "*" } ?: t.surface) }
+}
+
+/**
+ * Where a word starts in [text], as character offsets, or null where the text
+ * has no kana: what the AMLL column's emphasis takes for a word in a line
+ * written without spaces (the desktop's `_ja_starts`). Chinese has no kana, so
+ * it stays a syllable at a time, as there.
+ *
+ * Loads the dictionary the first time, so not for a frame to ask.
+ */
+fun wordStarts(text: String): Set<Int>? {
+    if (!HAS_KANA.containsMatchIn(text)) return null
+    val tokens = runCatching { tokenizer.tokenize(canon(text)) }.getOrNull() ?: return null
+    if (tokens.sumOf { it.surface.length } != text.length) return null
+    val out = LinkedHashSet<Int>()
+    var at = 0
+    for ((i, t) in tokens.withIndex()) {
+        if (i == 0 || !joins(t, tokens[i - 1])) out.add(at)
+        at += t.surface.length
+    }
+    return out
 }

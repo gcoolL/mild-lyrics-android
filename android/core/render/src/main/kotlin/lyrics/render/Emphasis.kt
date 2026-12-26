@@ -59,6 +59,9 @@ internal fun empEasing(x: Double): Double {
 private val CJK_RE =
     Regex("[぀-ヿ⺀-⿟㐀-䶿一-鿿]")
 
+/** Whether [ch] (one character, as a string) is CJK -- the desktop's `_CJK`. */
+internal fun isCjk(ch: String): Boolean = CJK_RE.matches(ch)
+
 /** Under this many seconds a word is not being held, it is being said. */
 const val EMP_MIN = 1.0
 
@@ -95,11 +98,10 @@ const val EMP_CHAR_STEP = 0.06
  * CJK is exempt because the rate counts the wrong thing there: a whole phrase
  * is a handful of characters.
  */
-fun emphasized(core: String, dur: Double, bar: Double = 0.0, least: Double = EMP_MIN): Boolean {
+fun emphasized(core: String, dur: Double, least: Double = EMP_MIN): Boolean {
     // Never right to left: the light runs the wrong way through those words.
     if (core.any { Character.getDirectionality(it).let { d -> d == Character.DIRECTIONALITY_RIGHT_TO_LEFT ||
             d == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC } }) return false
-    if (bar > 0.0) return core.isNotEmpty() && dur >= bar
     // The desktop's per-letter bar since 2026-11 (`emphasised`): held when the
     // time spent is past least * max(EMP_SHORT, (letters / EMP_LETTERS)^EMP_POW);
     // CJK counted by its reading (a kana two, a kanji three).
@@ -168,7 +170,12 @@ data class Lit(val text: String, val light: Float, val up: Float = 0f, val scale
 /** A held word's characters, and the halo the word as a whole is wearing. */
 data class Emph(val parts: List<Lit>, val radius: Int, val held: Float, val room: Float = 1f,
                 /** When the last letter is back at rest: how long a line the voice has left is held for it. */
-                val until: Double? = null) {
+                val until: Double? = null,
+                /**
+                 * The whole WORD's light this frame, which a fragment's own letters do not know: it
+                 * spills past the fill edge onto the letter being reached (see [spill]).
+                 */
+                val lit: Float = parts.maxOfOrNull { it.light } ?: 0f) {
     /** Whether any letter is off its rest place or size, so the word must be drawn a letter at a time. */
     val bends: Boolean get() = room > 1.0001f || parts.any { it.up > 0.05f || it.scale > 1.0005f }
 }
@@ -190,10 +197,20 @@ fun emphOf(
     core: String, s: Double?, e: Double?, pos: Double, fm: Face,
     last: Boolean, glowScale: Float, pop: Float,
     parts: List<String>? = null, arrive: List<Double>? = null,
-    voiced: Double? = null, bar: Double = 0.0,
+    voiced: Double? = null,
     rise: Float = 1f, linger: Float = 0f, popGlow: Float = 0f,
     /** The line's own fade: a held word goes out with its line rather than snapping to rest. */
     fade: Float = 1f,
+    /**
+     * How long a word must be held to bend: Pop words held over, or AMLL's own
+     * second where that is 0 (the desktop's `held_bar`). The letter rate still
+     * applies on top, so a long word spoken is not a note held.
+     */
+    least: Double = EMP_MIN,
+    /** Jelly lines: every word of the line bends in full, a quick "in" as far as a held note. */
+    jelly: Float = 0f,
+    /** What makes a word a held note without it, where [jelly] lowered [least]. */
+    note: Double = least,
 ): Emph? {
     // The desktop's `Amll.emph_of` as it is now: the letters of a held word
     // grow, float up on a sine and come down staggered, each a little after
@@ -204,11 +221,14 @@ fun emphOf(
     if (s == null || e == null || txt.isEmpty()) return null
     if (pos >= e && linger <= 0f) return null
     val heldFor = voiced ?: (e - s)
-    if (!emphasized(txt, heldFor, bar)) return null
+    if (!emphasized(txt, heldFor, least)) return null
     val chars = parts ?: graphemes(txt)
     val n = chars.size
     if (n == 0) return null
-    var du = max(EMP_MIN, heldFor)
+    // A word that is only in because of the jelly moves as one held a second would, however long
+    // it really is: by its length, a slow song's ordinary words bent harder than a fast song's.
+    val uniform = jelly > 0f && !emphasized(txt, heldFor, note)
+    var du = if (uniform) EMP_MIN else max(EMP_MIN, heldFor)
 
     var amount = du / 2.0
     amount = if (amount > 1.0) sqrt(amount) else amount.pow(3)
@@ -218,7 +238,7 @@ fun emphOf(
     val halo = glowOf(txt, fm, held)
     var lit = halo.strength
     if (last) { amount *= 1.6; lit *= 1.5f; du *= 1.2 }
-    val reach = min(1.0, heldFor / EMP_MIN)
+    val reach = if (jelly > 0f) 1.0 else min(1.0, heldFor / EMP_MIN)
     amount = min(1.2, amount) * pop * reach
     lit = min(1.0f, lit) * (glowScale + popGlow)
 
@@ -229,18 +249,23 @@ fun emphOf(
 
     val at = arrive ?: (0 until n).map { s + (du / 2.5 / n) * it }
     val offs = at.map { max(0.0, it - s) }
-    val leans = listOf(0.0) + offs.zipWithNext { a, b -> min(LEAN_MAX, max(0.0, b - a)) }
+    var leans = listOf(0.0) + offs.zipWithNext { a, b -> min(LEAN_MAX, max(0.0, b - a)) }
     var lens = offs.map { o -> max(0.15, min(du, (end - o + EMP_LEAD) / 1.4)) }
     var floats = offs.indices.map { i -> max(0.15, min(du, (end - offs[i] + leans[i] + EMP_LEAD) / 1.4)) }
-    if (n > 1) {
+    if (n > 1 && !uniform) {
         // A late syllable (the y of happ|y) gets as long a pop as the first letter's.
         val past = end + empTail(heldFor) + EMP_LEAD
         val l0 = lens[0]; val f0 = floats[0]
         lens = offs.indices.map { i -> max(lens[i], min(du, min(l0, (past - offs[i]) / 1.4))) }
         floats = offs.indices.map { i -> max(floats[i], min(du, min(f0, (past - offs[i] + leans[i]) / 1.4))) }
     }
+    if (uniform) {
+        leans = leans.map { min(it, JELLY_LEN * 0.25) }
+        lens = List(n) { JELLY_LEN }
+        floats = leans.map { JELLY_LEN + it / 1.4 }
+    }
     // Pop is how far the word bends, so it scales the bob too; 1 is AMLL's 0.05em.
-    val swell = em * 0.05 * min(1f, rise) * max(0f, pop) * reach
+    val swell = em * 0.05 * min(1f, rise) * (if (jelly > 0f) jelly.toDouble() else max(0f, pop) * reach)
 
     // At linger 0 the letters rise as ever and the word settles as one over
     // the last 60% of the note, at rest as it ends.
@@ -282,11 +307,27 @@ fun emphOf(
     return Emph(out, halo.radius, held, room, until)
 }
 
+/**
+ * How strongly the light behind one letter is drawn: its [own], or the [word]'s while the fill
+ * [edge] is reaching it, handed back to its own as the edge moves on past -- the desktop's
+ * `emph_glow`. Switched at once, it was a flash and a drop on every letter in turn. [right] is
+ * where the letter's halo ends; a null edge is a fragment filled whole.
+ */
+internal fun spill(own: Float, word: Float, edge: Float?, soft: Float, right: Float): Float {
+    if (edge == null || edge - soft >= right) return own
+    val hand = ((right + soft - edge) / max(1e-6f, 2f * soft)).coerceIn(0f, 1f)
+    return own + (max(own, word) - own) * hand
+}
+
 /** How long a held word goes on moving after the note: 30% of it, 0.3s to 0.6s. */
 fun empTail(held: Double): Double = min(0.6, max(0.3, 0.3 * held))
 
 /** A letter's float sets off when the one before it arrives, by at most this. */
 const val LEAN_MAX = 0.6
+
+/** Jelly lines: how short a word may be and still bend, and how long each letter of it takes. */
+const val JELLY_BAR = 0.05
+const val JELLY_LEN = 0.5
 
 /** A letter's light runs this share of its grow. */
 const val EMP_GLOW = 0.4

@@ -5,7 +5,7 @@ desk, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 sys.path.insert(0, str(desk / "mild-lyrics"))
 sys.path.insert(0, str(desk))
 import os; os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-import renderers as RD
+import desk as D; RD = D.whole("renderers")
 
 class Ruler:
     def horizontalAdvance(self, txt): return 10.0 * len(txt)

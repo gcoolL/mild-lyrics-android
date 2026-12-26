@@ -91,6 +91,7 @@ object Updater {
     /** The activity has started: the changes since last time, and the launch check. */
     fun started(ctx: Context, set: lyrics.viewer.Settings) {
         app = ctx.applicationContext
+        if (Sends.held) return             // after the yes: what changed is looked up as well
         val p = prefs(ctx)
         val now = version(ctx)
         val was = p.getString("last_version", "").orEmpty()
@@ -120,6 +121,7 @@ object Updater {
 
     /** The settings row, the desktop's `update_now`: install what was found, or look first and then install. */
     fun updateNow(ctx: Context, set: lyrics.viewer.Settings) {
+        Sends.updating = true
         when (val s = state) {
             is State.Checking, is State.Downloading, is State.Installing -> return
             is State.Found -> install(ctx, s.rel, quiet = false)
@@ -142,7 +144,7 @@ object Updater {
         val err = got.exceptionOrNull()
         if (err != null) {
             state = State.Offline(err.message ?: err.javaClass.simpleName)
-            if (byHand) toast(ctx, "Could not check for updates — ${err.message ?: "offline"}")
+            if (byHand) toast(ctx, "Couldn't check for updates: ${short(err)}")
             return
         }
         prefs(ctx).edit().putLong("checked_at", System.currentTimeMillis()).apply()
@@ -197,7 +199,7 @@ object Updater {
                         fail(c, wrong)
                     } else if (quiet) whenIdle(c, rel, f)
                     else commit(c, rel, f, quiet = false)
-                }, { fail(c, "could not download ${rel.shown} — ${it.message ?: it.javaClass.simpleName}") })
+                }, { fail(c, "the download failed (${short(it)})") })
             }
         }, "mild-update-get").start()
     }
@@ -205,7 +207,17 @@ object Updater {
     private fun fail(ctx: Context, why: String) {
         Log.w(TAG, why)
         state = State.Failed(why)
-        toast(ctx, "Could not update — $why")
+        toast(ctx, "Not updated: $why")
+    }
+
+    /** What went wrong, short enough for a message on screen; the log has the rest. */
+    private fun short(e: Throwable): String {
+        Log.w(TAG, e)
+        return when (e) {
+            is java.net.UnknownHostException, is java.net.ConnectException -> "no connection"
+            is java.net.SocketTimeoutException -> "no answer"
+            else -> (e.message ?: e.javaClass.simpleName).take(60)
+        }
     }
 
     private fun download(ctx: Context, rel: Release): File {
@@ -304,7 +316,7 @@ object Updater {
                     s.commit(back.intentSender)
                 }
             }
-            done.exceptionOrNull()?.let { e -> main.post { fail(ctx, "could not install — ${e.message ?: e.javaClass.simpleName}") } }
+            done.exceptionOrNull()?.let { e -> main.post { fail(ctx, short(e)) } }
         }, "mild-update-install").start()
     }
 

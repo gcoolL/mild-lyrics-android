@@ -1,5 +1,6 @@
 package lyrics.sources
 
+import lyrics.document.writeWhole
 import java.io.File
 
 /**
@@ -36,7 +37,7 @@ class FileStore(private val dir: File) : Store {
     private fun at(key: String) = File(dir, key.replace(Regex("[^A-Za-z0-9._-]"), "_"))
     override fun read(key: String) = at(key).takeIf { it.isFile }?.readText()
     override fun write(key: String, text: String) {
-        runCatching { dir.mkdirs(); at(key).writeText(text) }
+        runCatching { dir.mkdirs(); at(key).writeWhole(text) }
     }
     override fun age(key: String) = at(key).takeIf { it.isFile }
         ?.let { (System.currentTimeMillis() - it.lastModified()) / 1000.0 }

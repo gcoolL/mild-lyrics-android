@@ -41,6 +41,20 @@ private fun peopleOf(slot: JsonElement?): List<Person> = when (slot) {
     is JsonPrimitive -> slot.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { listOf(Person(it)) } ?: emptyList()
 }
 
+private const val WS = " \\t\\n\\u000b\\u000c\\r\\u00a0\\u2000-\\u200a\\u3000"
+
+// What stands in a songwriter credit for nobody: "UNKNOWN WRITER", "NM UNKNOWN WRITER", "-". The whole name only:
+// Unknown Brain is an act, and "[traditional]" says something.
+private val NO_WRITER = Regex("(?:nm[$WS]+)?unknown[$WS]+(?:song)?writers?|[-\u2013\u2014]+", RegexOption.IGNORE_CASE)
+
+/** Whether a songwriter's name is empty or one of the placeholders for nobody -- the desktop's `no_writer`. */
+fun noWriter(name: String?): Boolean = name.orEmpty().trim().let { it.isEmpty() || NO_WRITER.matches(it) }
+
+/** The songwriters a lyric names, without the placeholders. The document itself keeps them as they came. */
+fun writersOf(body: JsonObject?): List<String> =
+    (payload(body)["SongWriters"] as? JsonArray).orEmpty()
+        .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }.filterNot { noWriter(it) }
+
 /** Everybody a document credits with its TIMING, best claim first -- not the songwriters. */
 fun creditsOf(body: JsonObject?): List<Person> {
     val doc = payload(body)

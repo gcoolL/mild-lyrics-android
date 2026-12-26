@@ -58,6 +58,7 @@ object SpotifySession {
      * the grab is only started.
      */
     fun token(ctx: Context): String {
+        if (lyrics.player.Net.held) return ""          // its web view does not pass the gate in Sends
         restore(ctx)
         val now = System.currentTimeMillis()
         if (token.isNotEmpty() && now < expires - 10 * 60_000L) return token
@@ -125,8 +126,14 @@ object SpotifySession {
             val o = runCatching { Json.parseToJsonElement(String(body)).jsonObject }.getOrNull()
             val tok = o?.get("accessToken")?.jsonPrimitive?.contentOrNull.orEmpty()
             if (r.isSuccessful && tok.isNotEmpty()) {
-                val exp = o?.get("accessTokenExpirationTimestampMs")?.jsonPrimitive?.longOrNull
-                    ?.takeIf { it > 0 } ?: (System.currentTimeMillis() + 3_000_000)
+                // Read as Spotify sends it, but never as already over: in seconds, missing, or behind
+                // the phone's clock, a fresh token was taken for an expired one and every ask said
+                // "no Spotify web-player token" (Liked Songs and Home never came).
+                val now = System.currentTimeMillis()
+                val said = o?.get("accessTokenExpirationTimestampMs")?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()?.toLong()
+                val inMs = said?.let { if (it in 1..99_999_999_999L) it * 1000 else it }
+                val exp = inMs?.takeIf { it > now + 5 * 60_000L } ?: (now + 3_000_000)
+                if (inMs != exp) android.util.Log.w("MildLyrics", "spotify token: expiry said ${said ?: "nothing"}, kept for 50 min")
                 token = tok; expires = exp; lastFault = ""
                 anonymous = o?.get("isAnonymous")?.jsonPrimitive?.contentOrNull == "true"
                 android.util.Log.i("MildLyrics", "spotify token: " + (if (anonymous) "anonymous" else "logged in") +

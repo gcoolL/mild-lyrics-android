@@ -20,5 +20,7 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    // The recorded answers are tens of megabytes of JSON.
+    maxHeapSize = "1536m"
     testLogging { showStandardStreams = true }
 }

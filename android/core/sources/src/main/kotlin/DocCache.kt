@@ -1,5 +1,6 @@
 package lyrics.sources
 
+import lyrics.document.writeWhole
 import kotlinx.serialization.json.*
 import java.io.File
 
@@ -39,7 +40,17 @@ data class Kept(
     /** What the blend or the source called itself, for the credit line. */
     val from: String,
     val quality: String,
+    /** False where a source that failed when this was asked could still beat it: shown, and asked about again. */
+    val settled: Boolean = true,
 )
+
+/** Whether an answer from [source] stands though the sources in [missed] failed: only word timing from one above them all. */
+internal fun stands(quality: String, source: String, names: List<String>, missed: List<String>): Boolean {
+    val gone = missed.filter { it in names }
+    if (gone.isEmpty()) return true
+    if (quality != "syllable" || source !in names) return false
+    return gone.all { names.indexOf(it) > names.indexOf(source) }
+}
 
 class DocCache(private val dir: File) {
 
@@ -76,10 +87,14 @@ class DocCache(private val dir: File) {
         }
         val used = maxOf(taken, runCatching { file.lastModified() }.getOrDefault(0L))
         if (now - used > HIT_TTL) return null
+        // Spicy's terms: nothing of theirs kept past SPICY_MAX_AGE from its fetch, used or not.
+        if (spicyStale(doc)) { runCatching { file.delete() }; return null }
         // Read is use: the mtime is what a hit ages from.
         runCatching { file.setLastModified(now) }
-        return Kept(doc, rec.strOf("source"), rec.strOf("from"),
-                    rec.strOf("quality").ifEmpty { quality(doc) })
+        val grade = rec.strOf("quality").ifEmpty { quality(doc) }
+        val missed = (rec["missed"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+        return Kept(doc, rec.strOf("source"), rec.strOf("from"), grade,
+                    stands(grade, rec.strOf("source"), names, missed))
     }
 
     /** Whatever document is stored for [tid], asked any way at all -- for searching the words. */
@@ -87,12 +102,22 @@ class DocCache(private val dir: File) {
         Json.parseToJsonElement(at(tid).readText()).jsonObject["doc"] as? JsonObject
     }.getOrNull()?.takeIf { it.isNotEmpty() }
 
-    /** Remember an answer, and what was asked to get it. Never throws. */
+    /**
+     * Whatever is stored for [tid], asked any way at all: what there is to show while nothing can
+     * be asked. Never past what Spicy's terms allow.
+     */
+    fun any(tid: String): Kept? = runCatching {
+        val rec = Json.parseToJsonElement(at(tid).readText()).jsonObject
+        val doc = (rec["doc"] as? JsonObject)?.takeIf { it.isNotEmpty() && !spicyStale(it) } ?: return null
+        Kept(doc, rec.strOf("source"), rec.strOf("from"), rec.strOf("quality").ifEmpty { quality(doc) })
+    }.getOrNull()
+
+    /** Remember an answer, what was asked to get it, and the sources that failed meanwhile. Never throws. */
     fun write(tid: String, kept: Kept, names: List<String>, bar: Int,
-              people: String = "") {
+              people: String = "", missed: Collection<String> = emptyList()) {
         runCatching {
             dir.mkdirs()
-            at(tid).writeText(buildJsonObject {
+            at(tid).writeWhole(buildJsonObject {
                 put("rev", CACHE_REV)
                 put("at", System.currentTimeMillis().toDouble())
                 put("source", kept.source)
@@ -101,6 +126,7 @@ class DocCache(private val dir: File) {
                 put("names", JsonArray(names.map { JsonPrimitive(it) }))
                 put("bar", bar)
                 put("people", people)
+                if (missed.isNotEmpty()) put("missed", JsonArray(missed.map { JsonPrimitive(it) }))
                 kept.doc?.let { put("doc", it) }
             }.toString())
         }
@@ -126,7 +152,7 @@ class DocCache(private val dir: File) {
                 val taken = ((rec["at"] as? JsonPrimitive)?.doubleOrNull ?: 0.0).toLong()
                 val doc = rec["doc"] as? JsonObject
                 if (doc == null || doc.isEmpty()) now - taken > MISS_TTL
-                else now - maxOf(taken, f.lastModified()) > HIT_TTL
+                else now - maxOf(taken, f.lastModified()) > HIT_TTL || spicyStale(doc)
             }
             if (stale && runCatching { f.delete() }.getOrDefault(false)) gone++
         }

@@ -55,4 +55,28 @@ class CreditsTest {
         assertEquals(listOf("Max Martin", "Ali Payami"), got.groups.single().second.map { it.name })
         assertNull(creditsFromDoc(j("""{}""")))
     }
+
+    // The desktop's `test_no_writer.py`.
+    private val band = listOf("Luke Olson", "Walter Kosner")
+    private fun doc(vararg w: String) = JsonObject(mapOf("SongWriters" to JsonArray(w.map { JsonPrimitive(it) })))
+
+    @Test fun placeholdersAreNobodyAndRealNamesStay() {
+        for (n in listOf("UNKNOWN WRITER", "Unknown Writer", "NM UNKNOWN WRITER", "unknown  songwriter", "unknown\u00a0writer", "-", "\u2013", "", "  ", null))
+            assertEquals(true, noWriter(n), "nobody: $n")
+        for (n in listOf("Unknown Brain", "A Ghoul Writer", "[traditional]", "Unknown", "Jean-Luc", "3!", "- Pluggnb", "Unknown Writer Jr"))
+            assertEquals(false, noWriter(n), "somebody: $n")
+        assertEquals(band, writersOf(doc(band[0], "UNKNOWN WRITER", band[1])))
+        assertEquals(emptyList(), writersOf(null))
+        assertEquals(band, appleNames("Luke Olson, UNKNOWN WRITER & Walter Kosner"))
+        assertEquals(band, creditsFromDoc(doc("-", *band.toTypedArray()))!!.groups.single().second.map { it.name })
+        assertNull(creditsFromDoc(doc("UNKNOWN WRITER")))
+    }
+
+    @Test fun creditsKeptBeforeLoseTheirPlaceholders() {
+        val old = SongCredits(listOf("Written by" to listOf(Credit(band[0]), Credit("UNKNOWN WRITER")), "Produced by" to listOf(Credit("-"))), "Apple Music")
+        assertEquals(listOf("Written by" to listOf(Credit(band[0]))), old.named()!!.groups)
+        assertNull(SongCredits(listOf("Written by" to listOf(Credit("UNKNOWN WRITER"))), "Apple Music").named())
+        assertEquals(listOf("Luke Olson"), appleParse(j("""{"data":[{"attributes":{"kind":"composer-and-lyrics"},"relationships":{"credit-artists":{"data":[
+            {"attributes":{"name":"UNKNOWN WRITER","roleNames":["Songwriter"]}},{"attributes":{"name":"Luke Olson","roleNames":["Songwriter"]}}]}}}]}"""))[0].second.map { it.name })
+    }
 }

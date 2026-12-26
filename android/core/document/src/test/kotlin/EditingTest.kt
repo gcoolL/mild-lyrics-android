@@ -51,6 +51,28 @@ class EditingTest {
         assertEquals("v2", doc.lines[3].agent)
     }
 
+    /** A file read, written and read again, twice, as the editor saves it: its line's reading, and its syllables'. */
+    private fun readTwice(said: String, parts: Boolean): Pair<String, List<String>> {
+        val lead = Group(listOf(Syl("\u541b", 0.0, 1.0, parts, "kimi"), Syl("\u6b4c", 1.0, 2.0, false, "uta")), false, said)
+        var doc = Doc(listOf(Line(lead)), linkedMapOf())
+        repeat(2) { doc = fromBody(parseTtml(renderTtml(toBody(doc)))) }
+        return doc.lines[0].lead.let { g -> g.roman.ifEmpty { g.romanOfSyls() } to g.syls.map { it.roman } }
+    }
+
+    @Test
+    fun aLinesOwnReadingKeepsItsSpacesAndCapitals() {
+        // One word in the file's cuts, two in its reading: "kimiuta" came back (desktop PR #19).
+        assertEquals("kimi uta" to listOf("kimi", "uta"), readTwice("kimi uta", parts = true))
+        assertEquals("Kimi uta" to listOf("kimi", "uta"), readTwice("Kimi uta", parts = false))
+    }
+
+    @Test
+    fun aReadingTheSyllablesSpellIsNotKeptTwice() {
+        val lead = Group(listOf(Syl("\u541b", 0.0, 1.0, false, "kimi"), Syl("\u6b4c", 1.0, 2.0, false, "uta")), false, "kimi uta")
+        val doc = fromBody(parseTtml(renderTtml(toBody(Doc(listOf(Line(lead)), linkedMapOf())))))
+        assertEquals("", doc.lines[0].lead.roman)
+    }
+
     @Test
     fun peelLeavesMiddleBracketsAlone() {
         assertEquals(Triple("a (b) c", emptyList<String>(), emptyList<String>()),

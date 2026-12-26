@@ -64,7 +64,7 @@ fun norm(s: String?): String {
 }
 
 /** A bracketed tag: "(Radio Edit)", "（ウタ from ONE PIECE FILM RED）" -- the desktop's `BRACKETED`. */
-private val TAG_BRACKET = Regex("\\s*[(（\\[【]([^)）\\]】]{1,60})[)）\\]】]")
+internal val TAG_BRACKET = Regex("\\s*[(（\\[【]([^)）\\]】]{1,60})[)）\\]】]")
 
 private val TAG_TAIL = Regex("\\s+[-–—~～/|]\\s.*$|\\s+(?:feat|ft|featuring)\\.?\\s.*$", RegexOption.IGNORE_CASE)
 private val LATIN_OR_DIGIT = Regex("[a-z0-9]")

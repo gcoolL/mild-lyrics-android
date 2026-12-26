@@ -207,7 +207,7 @@ fun quietMarks(doc: JsonObject?): JsonObject {
             if (held.isNotEmpty()) {
                 out.add(y.edit("Text" to JsonPrimitive(held + text))); held = ""; continue
             }
-            if (!markOnly(text) || out.isEmpty()) { out.add(y); continue }
+            if (!markOnly(text) || out.isEmpty() || spokenMark(out.last(), y, syls.getOrNull(i + 1))) { out.add(y); continue }
             val prev = out.removeAt(out.size - 1)
             out.add(prev.edit(
                 "Text" to JsonPrimitive(prev.textOf("Text") + y.textOf("Text")),

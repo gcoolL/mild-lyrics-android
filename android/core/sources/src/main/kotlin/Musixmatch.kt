@@ -261,7 +261,7 @@ private val SCRIPTED = Regex(
     "[\u3040-\u30ff\u2e80-\u2fdf\u3400-\u4dbf\u4e00-\u9fff" +
         "\u1100-\u11ff\u3131-\u318e\uac00-\ud7a3\ud7b0-\ud7fb]")
 
-private fun scripted(s: String) = SCRIPTED.containsMatchIn(s)
+internal fun scripted(s: String) = SCRIPTED.containsMatchIn(s)
 
 /**
  * Songwriters, out of whichever copyright line came back with the words.

@@ -52,12 +52,13 @@ class Karaoke(v: View) : Pinned(v) {
         val band = fm.height() * 2.6f
         val low = height * 0.5f
         val divide = fm.height() * 0.35f
+        var under = low + divide
         for ((slot, i) in slots.entries.sortedBy { it.key }) {
             val ln = v.lines[i]
             val coming = i !in live
             val act = if (coming) 0f else actOf(i, live)
             val rows = rowsOf(ln, fm, width)
-            val own = rows.size * fm.height() * 1.06f
+            val own = blockH(ln, rows, fm, width)
             val h = own + adlibsH(i, live, small, width)
             val top = if (slot != 0) max(low + (band - h) / 2, low + divide)
                       else min(low - band + (band - h) / 2, low - divide - h)
@@ -71,7 +72,9 @@ class Karaoke(v: View) : Pinned(v) {
             mark(i, top, own, x0, width, v.scroll)
             drawAdlibs(c, i, live, small, x0, width, top + own, at,
                        if (coming) 0.6f else 1.0f)
+            under = max(under, top + h)
         }
+        creditsHere(c, x0, width, under + small.height() * 0.7f, height, at)
     }
 
     /** How far into its run-up a line that has not started yet is. */

@@ -29,7 +29,7 @@ import lyrics.player.Track
  */
 @UnstableApi
 @Composable
-fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: String, canRead: Boolean, canFollow: Boolean,
+fun HomeTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, nowTitle: String, nowArtist: String, canRead: Boolean, canFollow: Boolean,
             onAllowLibrary: () -> Unit, onAllowFollow: () -> Unit, bottom: androidx.compose.ui.unit.Dp) {
     @Suppress("UNUSED_EXPRESSION") queue.scanned
     val ctx = LocalContext.current
@@ -53,6 +53,9 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
                     "Allow", onAllowLibrary)
         }
 
+        // With no connection: what is here, and nothing asked.
+        if (Offline.now) { OfflineHome(queue, likes, nav, remember { lyrics.viewer.Settings(ctx) }); Spacer(Modifier.height(24.dp)); return@Column }
+
         // Made from your listening, three ways -- from the catalogue, never
         // the phone's own files (the desktop's `build_recs`). All three are
         // asked for together, so switching between them is instant.
@@ -65,6 +68,7 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
         // down when the answer came. Asked again behind them, and swapped in
         // only where something changed.
         val made = remember { mutableStateMapOf<String, Pair<List<Recs.Pick>, String>>().apply { putAll(HomeKept.load(ctx)) } }
+        val set = remember { lyrics.viewer.Settings(ctx) }
         LaunchedEffect(nowTitle, nowArtist, heardLog.version / 5) {
             // The song is often read a moment after the screen is up: one ask, not two.
             kotlinx.coroutines.delay(400)
@@ -72,7 +76,10 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
             for (m in listOf(mode) + listOf("history", "song", "fresh").filter { it != mode }) {
                 if (m == "song" && nowTitle.isBlank()) continue
                 val got = withContext(Dispatchers.IO) {
-                    runCatching { Recs.forMode(m, heardLog, fallback, nowTitle, nowArtist) }.getOrNull()
+                    runCatching {
+                        Recs.forMode(m, heardLog, fallback, nowTitle, nowArtist, set.dropSkips,
+                                     if (set.preferWbw) { t, a -> kinds.ofNames(t, a).let { it == "line" || it == "static" } } else null)
+                    }.getOrNull()
                 } ?: continue
                 val k = slot(m)
                 // An empty answer (the catalogue not answering) keeps what is shown.
@@ -81,12 +88,24 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
                 HomeKept.save(ctx, k, got)
             }
         }
-        Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 20.dp)) {
-            ShelfTitle(when (mode) { "song" -> "Like this song"; "fresh" -> "Something new"; else -> "Made from your listening" })
+        // On its side: four covers across, not two each taller than the
+        // screen, and the switch beside its title.
+        val side = sideways()
+        val card = if (isTv()) tvCard() else 140.dp
+        Column(Modifier.padding(start = 20.dp, end = 20.dp, top = if (side) 0.dp else 20.dp)) {
             val got = made[slot(mode)]
-            if (!got?.second.isNullOrEmpty()) Text(got!!.second, color = Mild.t(0.55f), fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-            Seg(listOf("history" to "Your listening", "song" to "This song", "fresh" to "Something new"), mode,
-                Modifier.padding(top = 12.dp, bottom = 16.dp)) { mode = it }
+            val head: @Composable () -> Unit = {
+                ShelfTitle(when (mode) { "song" -> "Like this song"; "fresh" -> "Something new"; else -> "Made from your listening" })
+                if (!got?.second.isNullOrEmpty()) Text(got!!.second, color = Mild.t(0.55f), fontSize = 13.5.sp, fontWeight = FontWeight.Medium,
+                                                       maxLines = if (side) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
+            }
+            val switch: @Composable (Modifier) -> Unit = { m ->
+                Seg(listOf("history" to "Your listening", "song" to "This song", "fresh" to "Something new"), mode, m) { mode = it }
+            }
+            if (side) Row(Modifier.padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 16.dp)) { head() }
+                switch(Modifier)
+            } else { head(); switch(Modifier.padding(top = 12.dp, bottom = 16.dp)) }
             val picks = got?.first.orEmpty().take(4)
             when {
                 mode == "song" && nowTitle.isBlank() -> Text("Play something and this fills with songs near it.", color = Mild.t(0.55f), fontSize = 13.5.sp)
@@ -94,7 +113,7 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
                 picks.isEmpty() -> Text("Play a few songs and this fills in from what you listen to.", color = Mild.t(0.55f), fontSize = 13.5.sp)
             }
             val list = picks.map { it.track }
-            for ((row, pair) in picks.withIndex().chunked(2).withIndex()) {
+            for ((row, pair) in picks.withIndex().chunked(if (side) 4 else 2).withIndex()) {
                 Row(Modifier.padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     for ((i, p) in pair) key(p.track.title + p.track.artist) {
                         val q by produceState<String?>(null, p.track.title) {
@@ -104,7 +123,7 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
                              badge = if (q == "syllable") "Word-by-word" else "", artUrl = p.track.art,
                              modifier = Modifier.weight(1f)) { nav.playSpotify(list, i) }
                     }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                    repeat((if (side) 4 else 2) - pair.size) { Spacer(Modifier.weight(1f)) }
                 }
                 @Suppress("UNUSED_EXPRESSION") row
             }
@@ -113,9 +132,10 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
         // From every player followed, as the desktop's is; this phone's own
         // plays where nothing has been heard elsewhere yet.
         val heard = remember { Heard.get(ctx) }
-        val recent = remember(queue.version, tracks.size, heard.version) {
-            heard.recent(3).map { it.asSp() }.ifEmpty {
-                Suggest.recent(station, 3).map { SpTrack("", it.title, it.artist, it.album, "", it.length) }
+        val across = if (side) 5 else 3
+        val recent = remember(queue.version, tracks.size, heard.version, across) {
+            heard.recent(across).map { it.asSp() }.ifEmpty {
+                Suggest.recent(station, across).map { SpTrack("", it.title, it.artist, it.album, "", it.length) }
             }
         }
         if (recent.isNotEmpty()) Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 20.dp)) {
@@ -126,7 +146,7 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
                     Tile(queue, local, t.album, t.title, t.artist, titleSize = 14.5.sp, artUrl = t.art,
                          modifier = Modifier.weight(1f)) { nav.playSpotify(recent, i) }
                 }
-                repeat(3 - recent.size) { Spacer(Modifier.weight(1f)) }
+                repeat(across - recent.size) { Spacer(Modifier.weight(1f)) }
             }
         }
 
@@ -155,11 +175,11 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
             Text("From artists you play", color = Mild.t(0.55f), fontSize = 13.5.sp, fontWeight = FontWeight.Medium,
                  modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 10.dp))
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                for (r in soon.take(12)) Column(Modifier.width(140.dp).clip(RoundedCornerShape(10.dp)).clickable {
+                for (r in soon.take(12)) Column(Modifier.width(card).clip(RoundedCornerShape(10.dp)).clickable {
                     if (r.url.isNotEmpty()) runCatching { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
                         android.net.Uri.parse(r.url)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 }) {
-                    Art(r.art.ifEmpty { null }, r.art.ifEmpty { null }, 320, r.title, Modifier.size(140.dp), radius = 8.dp)
+                    Art(r.art.ifEmpty { null }, r.art.ifEmpty { null }, 320, r.title, Modifier.size(card), radius = 8.dp)
                     Text(r.title, color = Mild.t, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                          overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
                     Text(r.artist, color = Mild.t(0.55f), fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -176,7 +196,7 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
                 sp.forEachIndexed { i, t ->
                     val local = remember(t, tracks.size) { queue.localNamed(t.title, t.artist) }
                     Tile(queue, local, t.album, t.title, t.artist, titleSize = 14.sp, artUrl = t.art,
-                         modifier = Modifier.width(130.dp)) { nav.playSpotify(sp, i) }
+                         modifier = Modifier.width(if (isTv()) card else 130.dp)) { nav.playSpotify(sp, i) }
                 }
             }
         }
@@ -211,9 +231,9 @@ fun HomeTab(queue: Queue, kinds: Kinds, nav: Nav, nowTitle: String, nowArtist: S
                 ShelfTitle(shelf.title, Modifier.padding(start = 20.dp, end = 20.dp, bottom = 10.dp))
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    for (it in shelf.items.take(10)) Column(Modifier.width(140.dp).clip(RoundedCornerShape(10.dp))
+                    for (it in shelf.items.take(10)) Column(Modifier.width(card).clip(RoundedCornerShape(10.dp))
                         .clickable { nav.open(LibPage.Spotify(it.uri, it.name, it.sub)) }) {
-                        Art(it.art.ifEmpty { null }, it.art.ifEmpty { null }, 320, it.name, Modifier.size(140.dp), radius = 8.dp)
+                        Art(it.art.ifEmpty { null }, it.art.ifEmpty { null }, 320, it.name, Modifier.size(card), radius = 8.dp)
                         Text(it.name, color = Mild.t, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                              overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
                         if (it.sub.isNotEmpty()) Text(it.sub, color = Mild.t(0.55f), fontSize = 12.5.sp, maxLines = 2,

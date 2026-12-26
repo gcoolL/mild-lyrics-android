@@ -19,8 +19,8 @@ class HyphenTest {
         // Timing still spread over the letters, and the whole piece covered.
         val timed = splitToFit(Piece(0.0, 2.0, "Na-na-na-na-na-na-na", false), face, 190f)
         assertEquals(2.0, timed.last().end)
-        // No hyphen: cut where it stops fitting, as before.
-        assertEquals(listOf("abcdefghij", "klm"),
+        // No hyphen of its own: cut where one still fits after the letters.
+        assertEquals(listOf("abcdefghi-", "jklm"),
             splitToFit(Piece(0.0, 1.0, "abcdefghijklm", false), face, 100f).map { it.text })
     }
 }

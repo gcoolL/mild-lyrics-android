@@ -298,3 +298,14 @@ private fun DrawScope.drawMesh(look: MeshLook, t: Double) {
         }
     }
 }
+
+/**
+ * The dark bands at the top and bottom of the wall, over it and the
+ * visualiser and under the words (which fade at the edges by themselves here).
+ */
+@Composable
+fun Vignette(trueBlack: Boolean) {
+    val ink = if (trueBlack) Color.Black else Color(7, 7, 10)
+    val none = ink.copy(alpha = 0f)
+    Canvas(Modifier.fillMaxSize()) { drawRect(Brush.verticalGradient(0f to ink, 0.26f to none, 0.74f to none, 1f to ink)) }
+}

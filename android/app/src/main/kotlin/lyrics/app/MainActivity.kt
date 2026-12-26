@@ -1,7 +1,10 @@
 package lyrics.app
 
+import lyrics.player.LanSpeakers
 import androidx.lifecycle.repeatOnLifecycle
+import lyrics.player.Fx
 import lyrics.player.Autoplay
+import lyrics.player.Net
 import lyrics.viewer.Ink
 
 import android.graphics.Color
@@ -30,6 +33,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.graphics.Color as UiColor
 import androidx.compose.ui.platform.LocalContext
@@ -43,7 +47,9 @@ import lyrics.clock.Meta
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import lyrics.clock.songKey
+import lyrics.sources.syncsOff
 import lyrics.sources.spicyAsks
+import lyrics.sources.spicyMade
 import lyrics.sources.SongCredits
 import lyrics.sources.creditsFromDoc
 import lyrics.document.payload as docPayload
@@ -64,6 +70,7 @@ import lyrics.document.renderTtml
 import lyrics.sources.Review
 import lyrics.sources.Mark
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -97,7 +104,10 @@ import lyrics.viewer.VizLayer
 import androidx.compose.ui.graphics.graphicsLayer
 import lyrics.viewer.KawarpLook
 import lyrics.viewer.MeshLook
-import lyrics.viewer.reducedMotion
+import lyrics.tags.said
+import lyrics.viewer.CoverViz
+import lyrics.viewer.Vignette
+import lyrics.viewer.calm
 import lyrics.viewer.LocalInkLight
 
 /**
@@ -110,7 +120,7 @@ import lyrics.viewer.LocalInkLight
  */
 class MainActivity : ComponentActivity() {
 
-    override fun onStart() { super.onStart(); Floating.appVisible(this, true); Updater.shown(this, true) }
+    override fun onStart() { super.onStart(); Floating.appVisible(this, true); Updater.shown(this, true); ConnectHost.current?.opened() }
     override fun onStop() { super.onStop(); Floating.appVisible(this, false); Updater.shown(this, false) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -125,7 +135,6 @@ class MainActivity : ComponentActivity() {
         }
 
         takeFile(intent)
-        runCatching { Updater.started(this, Settings(this)) }
         try {
             enableEdgeToEdge()
             setContent {
@@ -135,6 +144,7 @@ class MainActivity : ComponentActivity() {
                 // port looked like beside the desktop it came from.
                 val ctx = LocalContext.current
                 val look = remember { Settings(ctx) }
+                val rings = remember { Rings() }
                 @Suppress("UNUSED_EXPRESSION") look.changed
                 val family = lyrics.viewer.displayFamily(look.font, look.fontWhere == "everywhere")
                 // The chrome's theme: dark, light, or whatever the phone is.
@@ -161,6 +171,7 @@ class MainActivity : ComponentActivity() {
                     window?.let { androidx.core.view.WindowCompat.getInsetsController(it, it.decorView)
                         .isAppearanceLightStatusBars = light }
                 }
+                val tv = tvNow(look.tvMode)
                 MaterialTheme(
                     colorScheme = scheme,
                     typography = MaterialTheme.typography.let { t ->
@@ -186,8 +197,12 @@ class MainActivity : ComponentActivity() {
                             color = MaterialTheme.colorScheme.background,
                         ) {
                             androidx.compose.runtime.CompositionLocalProvider(
-                                lyrics.viewer.LocalInkLight provides light) {
-                                Box(Modifier.fillMaxSize()) { Screen(); RemoteVolume(Modifier.align(androidx.compose.ui.Alignment.TopCenter)) }
+                                lyrics.viewer.LocalInkLight provides light, LocalTv provides tv, LocalRings provides rings,
+                                LocalIndication provides if (tv) TvRing else LocalIndication.current) {
+                                Box(Modifier.fillMaxSize()) {
+                                    Screen(); RemoteVolume(Modifier.align(androidx.compose.ui.Alignment.TopCenter))
+                                    if (tv) RingLayer(rings, Modifier.matchParentSize())
+                                }
                             }
                         }
                     }
@@ -247,6 +262,13 @@ class MainActivity : ComponentActivity() {
             ListenAlong.offered = link.toString()
             return
         }
+        // A song, album or playlist shared from another player: its link, opened in Search.
+        if (intent?.action == android.content.Intent.ACTION_SEND) intent.getStringExtra(android.content.Intent.EXTRA_TEXT)
+            ?.let { lyrics.sources.findLink(it) }?.takeIf { it.kind != "id" && it.service != "number" }?.let { link ->
+                setIntent(android.content.Intent())
+                Pasted.shared = link.url
+                return
+            }
         val uri: android.net.Uri = when (intent?.action) {
             android.content.Intent.ACTION_SEND ->
                 @Suppress("DEPRECATION") intent.getParcelableExtra(android.content.Intent.EXTRA_STREAM)
@@ -352,29 +374,44 @@ private fun Screen() {
     // Mild Connect: the paired phones and computers, one player between them.
     val connect = remember { ConnectHost(context, queue, nowPlaying) }
     DisposableEffect(connect) { onDispose { connect.close() } }
+    /** The song this screen follows, from what the players said -- shared with the mini player over other apps. */
+    fun choose(asked: lyrics.clock.Reading?): lyrics.clock.Reading? {
+        val here = Recognise.orAround(asked?.let { r ->
+            // This app's own player is asked directly, not through its session.
+            if (r.who == context.packageName) queue.live(r) else r })
+        // A paired device that plays (Mild Connect) is followed while nothing plays here.
+        return connect.reading(here) ?: here
+    }
+    // The mini player follows on its own while this screen is away: it chooses as this screen does,
+    // or it showed the phone's own stopped song instead of the one the PC was playing.
+    DisposableEffect(follow, connect) {
+        follow.choose = { asked -> choose(asked)?.also { connect.pushLyrics(it.tid, lyrics, set.foldAdlibs) } }
+        onDispose { follow.choose = null }
+    }
     LaunchedEffect(allowed) {
         var lastAsk = 0L
         var lastFrame = 0L
         while (true) {
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastAsk > 250) {
+            // Four times a second, and at once when a player says it changed: a play or a pause
+            // waited for the next turn of the poll before the button and the words followed it.
+            if (nowMs - lastAsk > 250 || Floating.takeMoved()) {
                 lastAsk = nowMs
                 allowed = nowPlaying.allowed()
                 if (allowed) {
-                    val here = Recognise.orAround(nowPlaying.read()?.let { r ->
-                        // This app's own player is asked directly, not through its session.
-                        if (r.who == context.packageName) queue.live(r) else r })
-                    // A paired device that plays (Mild Connect) is followed, unless a
-                    // player on this phone is playing something else right now.
-                    val got = connect.reading()?.takeIf { here == null || here.status != "Playing" } ?: here
+                    // Off the drawing thread: asking every player over binder took 15-28 ms, four times a
+                    // second, and at 120 Hz each ask dropped two or three frames ("worst" ~50 ms).
+                    val asked = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { nowPlaying.read() }
+                    val got = choose(asked)
                     // Handed on only when something besides the clock moved: the
                     // position lives in `clock`, and a new reading four times a
                     // second recomposed the whole screen -- every click handler
                     // new, which an accessibility service (screen mirroring,
                     // the accessibility menu) answers by walking the whole tree.
                     if (!sameButClock(got, reading)) reading = got
-                    // A song only heard around the phone is not scrobbled as played.
-                    if (got?.who != "heard") lastfm.observe(got)
+                    // A song only heard around the phone is not scrobbled as played, nor one another
+                    // device plays: it scrobbles its own, and the song went to Last.fm twice.
+                    if (got?.who != "heard") lastfm.observe(got?.takeIf { it.source != "connect" })
                     heard.observe(got)
                     connect.observe(got, held)
                     if (got != null) {
@@ -460,10 +497,42 @@ private fun Screen() {
         onDispose { lifecycle.removeObserver(o) }
     }
     LaunchedEffect(canRead) { queue.connect(); if (canRead) queue.rescan() }
-    LaunchedEffect(Unit) { Offline.watch(context) }
-    // Offline (home_offline): no autoplay from the network while keeping to the phone.
-    val offlineNow = Offline.on(set.offline)
-    LaunchedEffect(set.autoplay, offlineNow) { queue.autoplay = set.autoplay && !offlineNow }
+    remember { Offline.watch(context); true }
+    // Offline (home_offline): the station plays, and autoplay picks, only what is on the phone.
+    var offlineWas by remember { mutableStateOf(set.offline) }
+    LaunchedEffect(set.offline) {
+        Offline.mode = set.offline
+        // Going online is what the question is about.
+        if (set.offline != offlineWas && set.offline != "on" && Sends.held && onboarded) Sends.ask()
+        offlineWas = set.offline
+    }
+    // The launch check and what changed since last time, once anything may be asked.
+    LaunchedEffect(Sends.held) { if (!Sends.held) runCatching { Updater.started(context, set) } }
+    LaunchedEffect(set.autoplay) { queue.autoplay = set.autoplay }
+    LaunchedEffect(Offline.now, set.playIn) {
+        Offline.spotifyPlays = Offline.now && set.playIn != "Mild Lyrics" && nowPlaying.sessions().any { it.packageName == "com.spotify.music" }
+    }
+    // Asked over again once there is somebody to ask.
+    LaunchedEffect(Offline.now, Offline.connected, set.offlineWords, Sends.held) { if (lyrics.asks()) lyrics.wake() }
+    // Songs kept once heard, no more than is asked for.
+    LaunchedEffect(set.keepHeard) {
+        kotlinx.coroutines.delay(5_000)
+        withContext(Dispatchers.IO) { queue.stationRef.heard.trim() }
+    }
+    // Downloads a closed app left unfinished.
+    LaunchedEffect(Unit) {
+        Downloads.init(context)
+        Downloads.landed = { queue.rescan() }
+        Downloads.over = { saved, failed ->
+            scope.launch {
+                android.widget.Toast.makeText(context.applicationContext,
+                    (if (saved > 0) "Downloaded ${songsSaid(saved)}" else "Nothing was downloaded") +
+                        (if (failed > 0) "; $failed didn't work, see On this phone" else ""), android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        kotlinx.coroutines.delay(4_000)
+        if (!Net.metered) Downloads.resume()
+    }
     // The player's notification is its lock-screen control; from Android 13
     // it needs asking for, once, the first time the library is opened.
     val askNotify = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -475,51 +544,71 @@ private fun Screen() {
             askNotify.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
 
+    // Before the setup returns: a yes in it starts the lookups, and they go by the switches in it.
+    // The source list, as the settings have it: the reader's order, minus
+    // anything they switched off. Without this the toggles and the order in
+    // the settings screen moved nothing at all -- the walk always asked the
+    // shipped list.
+    lyrics.order = remember(set.srcOrder, set.sourcesGen) { applySyncs(set); sourcesFrom(set) }
+    lyrics.blendOn = { key -> set.blendOn(key) }
+    lyrics.localOn = { true }
+    // NetEase's word sync grafted onto line-timed lines goes with its Syncs entry
+    // (the desktop's apply_syncs): always under the simple list, which applies none.
+    lyrics.graftOn = { "netease@w" !in syncsOff }
+    lyrics.spotify = remember {
+        SpotifyWeb(spDc = { set.spotifyDc }, webToken = { SpotifySession.token(context) })
+    }
+    lyrics.uncensorOn = { set.uncensor }
+    lyrics.fileFirst = { set.fileFirst }
+    lyrics.asks = { !Net.held && queue.stationRef.offline.let { off -> !off || (Net.up && set.offlineWords) } }
+
     if (!onboarded) {
         Onboarding(set, queue, kinds, allowed, canRead,
-            onGrant = { context.startActivity(nowPlaying.grantIntent()) },
+            onGrant = { context.show(nowPlaying.grantIntent()) },
             onLibrary = { if (mayRead()) canRead = true else askAudio.launch(audioPermission) },
             onSources = { onboarded = true; nav.tab = Tab.SETTINGS; nav.settingsPage = "sources" },
             onDone = { onboarded = true; nav.tab = Tab.HOME })
         return
     }
+    if (Sends.asking) { SourcesAsk(set); return }
+    ServerAsk()
+    SoundAsk()
 
     val offsets = remember { Offsets(context) }
     DisposableEffect(offsets) { offsets.start(); onDispose { offsets.stop() } }
     // The radio's lyric bonus, which needs both halves: a MediaStore row on
     // one side and a song key on the other.
     queue.hasLyrics = { t -> songFromVideo(t.title, t.artist).let { (a, b) -> lyrics.timed(songKey(a, b)) } }
-    // The source list, as the settings have it: the reader's order, minus
-    // anything they switched off. Without this the toggles and the order in
-    // the settings screen moved nothing at all -- the walk always asked the
-    // shipped list.
-    lyrics.order = remember(set.srcOrder, set.sourcesGen) { sourcesFrom(set) }
-    lyrics.blendOn = { key -> set.blendOn(key) }
-    lyrics.localOn = { true }
-    lyrics.graftOn = { set.neGraft }
-    lyrics.spotify = remember {
-        SpotifyWeb(spDc = { set.spotifyDc }, webToken = { SpotifySession.token(context) })
+    remember { Catalogue.start(context.applicationContext); Homes.start(context.applicationContext); true }
+    ArtistArt.songs = { name -> queue.tracks.filter { t -> t.artist.substringBefore(",").trim().equals(name, ignoreCase = true) }.map { it.title }.take(3) }
+    Downloads.words = { t, a, al, long -> lyrics.forFile(t, a, al, long, set.geniusToken, set.foldAdlibs) }
+    lyrics.fileOf = { r ->
+        if (r.who == context.packageName || r.tid in lyrics.ahead) queue.fileOf(r.meta.title, r.meta.artist) else null
     }
-    lyrics.uncensorOn = { set.uncensor }
     lyrics.wanted = { tid -> reading?.tid == null || reading?.tid == tid || tid in lyrics.ahead }
-    // Fetch-ahead: the next few songs in the built-in queue are asked about
-    // while this one plays, so the words are there the moment each starts.
-    // Cleaned the way NowPlaying cleans this app's own session, so the key
-    // matches the one the song will have when it starts.
-    val ahead = if (Power.saving) minOf(set.fetchAhead, set.batteryAhead) else set.fetchAhead
-    val aheadKeys = queue.upNext.take(ahead.coerceIn(0, 10)).map {
-        val (t, a) = songFromVideo(it.title, it.artist)
-        it.copy(title = t, artist = a) to songKey(t, a)
-    }
-    LaunchedEffect(aheadKeys.map { it.second }) {
-        lyrics.ahead = aheadKeys.map { it.second }.toSet()
-        for ((t, key) in aheadKeys) {
-            if (!lyrics.due(key)) continue
-            val r = Reading(tid = key, status = "Paused", pos = 0.0, at = 0.0,
-                            meta = Meta(title = t.title, artist = t.artist,
-                                                     album = t.album, length = t.length))
-            runCatching { lyrics.fetchFor(r, set.geniusToken, set.foldAdlibs) }
-        }
+    // Fetch-ahead: the next few songs, of this phone's queue or of the paired device followed, are asked
+    // about while one plays, so the words are there the moment each starts. Not tied to this screen being drawn.
+    LaunchedEffect(Unit) {
+        fun row(tid: String, title: String, artist: String, album: String, length: Double) =
+            Reading(tid = tid, status = "Paused", pos = 0.0, at = 0.0, meta = Meta(title = title, artist = artist, album = album, length = length))
+        Ahead(next = {
+            val n = (if (Power.saving) minOf(set.fetchAhead, set.batteryAhead) else set.fetchAhead).coerceIn(0, 10)
+            val other = connect.playing()
+            when {
+                !lyrics.asks() -> emptyList()
+                // That device sends its own lyrics with a song, but only once it has them: needed here only while they are looked at.
+                other != null -> if (follow.watched) other.queue.take(n).map { row(connect.tidOf(it), it.title, it.artist, it.album, it.length) } else emptyList()
+                follow.visible || queue.isPlaying -> queue.upNext.ifEmpty { listOfNotNull(queue.following) }.take(n).map {
+                    // Cleaned the way NowPlaying cleans this app's own session, so the key is the one the song will have.
+                    val (t, a) = songFromVideo(it.title, it.artist)
+                    row(songKey(t, a), t, a, it.album, it.length)
+                }
+                else -> emptyList()
+            }
+        }, due = lyrics::due, told = { lyrics.ahead = it }) { r ->
+            lyrics.fetchFor(r, set.geniusToken, set.foldAdlibs)
+            android.util.Log.i("MildAhead", "looked up ${lyrics.ahead.count { !lyrics.due(it) }} of ${lyrics.ahead.size} to come" + if (follow.visible) "" else ", app not in front")
+        }.run()
     }
     lyrics.people = remember(set.peopleSkip, set.peoplePick) {
         PeopleRoster(set.peopleSkip, set.peoplePick)
@@ -541,25 +630,31 @@ private fun Screen() {
     // own radio where the account is logged in.
     LaunchedEffect(Unit) {
         val st = queue.stationRef
-        st.heardRecent = { heard.recent(300).map { it.title to it.artist } }
+        st.heardRecent = { heard.recent(Autoplay.REST_PLAYS).map { it.title to it.artist } }
+        st.heardPast = { Autoplay.history(heard.all().map { Triple(it.title, it.artist, it.at / 1000.0) }) }
         st.liked = { likes.named().map { (t, a, _) -> Autoplay.songKey(t, a) }.toSet() }
         st.favourites = {
             val tops = heard.topArtists(20, 30)
             val most = (tops.maxOfOrNull { it.second } ?: 1).toDouble()
             tops.associate { (a, n) -> Autoplay.norm(a) to n / most }
         }
+        st.leftOut = { if (set.dropSkips) heard.skipped(key = Autoplay::songKey) else emptySet() }
+        st.plain = { t, a -> set.preferWbw && kinds.ofNames(t, a).let { it == "line" || it == "static" } }
         st.spotifyRadio = { t, a -> SpotifyLib.radio(context.applicationContext, t, a) }
     }
 
     if (editing) {
-        val r = reading
-        val h = held
+        // The song and lyric the editor was opened for, held for as long as it is open: what is
+        // playing can change under it (another device, a session that drops out for a moment),
+        // and following that started the editor over or closed it without saving.
+        val (r, h) = remember { reading to held }
         if (r == null) { editing = false; return }
         EditorRoute(
             reading = r, held = h, lyrics = lyrics, queue = queue, nowPlaying = nowPlaying,
-            clock = clock, offset = (set.offset + offsets.extra(songKey(r.meta.title, r.meta.artist))).toDouble(),
+            clock = clock, offset = (set.offset + offsets.extra(songKey(r.meta.title, r.meta.artist), h)).toDouble(),
             set = set,
             onClose = { editing = false; held = null },
+            live = { reading },
         )
         return
     }
@@ -610,6 +705,7 @@ private fun Screen() {
     val got = held
     val saying = when {
         reading == null -> "Nothing playing"
+        Sends.held && rows.isEmpty() -> Sends.HELD_SAYS
         looking || got == null -> "Looking for lyrics…"
         got.doc == null || rows.isEmpty() -> "No lyrics for this song"
         else -> ""
@@ -617,6 +713,7 @@ private fun Screen() {
     val why = when {
         reading == null ->
             "Start something in any player and the words follow it."
+        Sends.held && rows.isEmpty() -> ""
         looking || got == null -> "Asking ${lyrics.order.size} sources."
         // A document came, but nothing in it could be drawn: saying "asked 0
         // sources" here (a kept answer has no walk to count) sent the hunt
@@ -655,10 +752,28 @@ private fun Screen() {
     val saveTtml = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/ttml+xml")
     ) { uri ->
-        val b = (held?.unmoved ?: held)?.body
-        if (uri != null && b != null) runCatching {
-            context.contentResolver.openOutputStream(uri)!!.use { it.write(renderTtml(b, true).toByteArray()) }
-        }.onSuccess { android.widget.Toast.makeText(context, "Saved", android.widget.Toast.LENGTH_SHORT).show() }
+        val h = held?.unmoved ?: held
+        val b = h?.body
+        if (uri == null || b == null) return@rememberLauncherForActivityResult
+        fun say(what: String) = android.widget.Toast.makeText(context, what, android.widget.Toast.LENGTH_SHORT).show()
+        fun write(doc: kotlinx.serialization.json.JsonObject) = runCatching {
+            context.contentResolver.openOutputStream(uri)!!.use { it.write(renderTtml(doc, true).toByteArray()) }
+        }.onSuccess { say("Saved") }.onFailure { say("Could not save: ${it.message}") }
+        // Spicy Lyrics' terms let its syncs be shown, never downloaded: the
+        // file gets Apple Music's sync in its place, as the desktop's Save.
+        if (!spicyMade(b)) { write(b); return@rememberLauncherForActivityResult }
+        val m = reading?.meta
+        say("Getting Apple Music's sync instead…")
+        scope.launch {
+            val apple = withContext(Dispatchers.IO) {
+                lyrics.appleInstead(h, m?.title.orEmpty(), m?.artist.orEmpty(), m?.album.orEmpty(), m?.length ?: 0.0)
+            }
+            if (apple != null) write(apple)
+            else {
+                say("Not saved: Apple Music has no sync")
+                runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri) }
+            }
+        }
     }
     val marks = remember(held?.body, set.reviewMarks) {
         if (!set.reviewMarks) emptyList() else runCatching { Review.of(held?.body) }.getOrDefault(emptyList<Mark>())
@@ -669,7 +784,7 @@ private fun Screen() {
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val got = lyrics.local.import(context, uri, uri.lastPathSegment)
+            val got = lyrics.local.import(context, uri, uri.lastPathSegment, reading?.meta?.let { it.title to it.artist }?.takeIf { it.first.isNotBlank() })
             android.widget.Toast.makeText(context,
                 got.fold({ "Filed the lyrics for $it" }, { "Could not take that file: ${it.message}" }),
                 android.widget.Toast.LENGTH_LONG).show()
@@ -682,7 +797,8 @@ private fun Screen() {
     // own time plus the offset back again.
     @Suppress("UNUSED_EXPRESSION") offsets.version
     val key = remember(reading?.meta?.title, reading?.meta?.artist) { songKey(reading?.meta?.title ?: "", reading?.meta?.artist ?: "") }
-    val extra = offsets.extra(key)
+    @Suppress("UNUSED_EXPRESSION") pcVersion.intValue
+    val extra = offsets.extra(key, held)
     // The output delay (the desktop's out_delay), only where the sound is
     // another app's coming out of this phone: our own player counts it already.
     OutDelay.mode = set.outDelay
@@ -696,11 +812,14 @@ private fun Screen() {
     val listen = remember { ListenAlong.get(context) }
     listen.queue = queue
     listen.playIn = { set.playIn }
+    listen.guests = { set.guests }
     @Suppress("UNUSED_EXPRESSION") listen.version
     val vizFeed = remember { VizFeed(context) }
     var vizSwell by remember { mutableFloatStateOf(0f) }
-    SideEffect { Debug.viz = { if (set.viz <= 0f) "off" else vizFeed.why.ifEmpty { vizFeed.beat.said() } } }
-    val vizWant = set.viz > 0f && Power.kept(set.batteryViz) && np.open && np.mode == NpMode.LYRICS
+    SideEffect { Debug.viz = { if (set.viz <= 0f && !set.artHalo) "off" else vizFeed.why.ifEmpty { vizFeed.beat.said() } } }
+    val vizWall = set.viz > 0f && Power.kept(set.batteryViz) && np.open && np.mode == NpMode.LYRICS
+    val vizCover = set.artHalo && Power.kept(set.batteryViz) && np.open && reading != null
+    val vizWant = vizWall || vizCover
     val vizReading by rememberUpdatedState(reading)
     val vizOwn by rememberUpdatedState(queue.playing?.uri)
     LaunchedEffect(seen, vizWant) {
@@ -720,7 +839,7 @@ private fun Screen() {
     }
     LaunchedEffect(set.strip) {
         if (set.strip && !Floating.allowed(context)) {
-            Pills.say("Allow Mild Lyrics to appear on top, for desktop lyrics", 5.0)
+            Pills.say("Allow Mild Lyrics to appear on top", 5.0)
             runCatching { context.startActivity(Floating.grantIntent(context)) }
         }
     }
@@ -728,7 +847,7 @@ private fun Screen() {
     var vizAsked by remember { mutableStateOf(false) }
     val askVizMic = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { ok ->
-        if (!ok) Pills.say("The visualiser hears other apps only with the microphone permission")
+        if (!ok) Pills.say("The visualiser needs the microphone")
     }
     LaunchedEffect(vizWant, reading?.outHere) {
         if (vizWant && reading?.outHere == true && !vizAsked &&
@@ -767,7 +886,10 @@ private fun Screen() {
             androidx.core.view.WindowCompat.getInsetsController(w, w.decorView).isAppearanceLightStatusBars = themeLight && !np.open
         }
     }
-    val seekPlayer: (Double) -> Unit = { to -> if (nowPlaying.seek(to)) clock.seek(to) }
+    // On screen at once: the loop above looks at the clock ten times a second while the song is paused.
+    val seekPlayer: (Double) -> Unit = { to -> if (nowPlaying.seek(to)) { clock.seek(to); clockNow.doubleValue = clock.position() } }
+    // Where a tapped line took the song from, and whether it played: a second tap makes it a play or pause there.
+    val tappedFrom = remember { arrayOfNulls<Pair<Double, Boolean>>(1) }
     Pills.on = set.statusPills
     DisposableEffect(Unit) {
         PlayerNews.listener = { Pills.say(it) }
@@ -784,12 +906,12 @@ private fun Screen() {
         val outside = r == null || r.who == "heard" || r.status != "Playing"
         val forKey = if (outside) "around" else
             queue.onAir?.let { "radio:" + it.uuid }?.takeIf { r!!.who == context.packageName } ?: (r!!.tid ?: "")
-        if (hand) Pills.say("Listening\u2026", 11.0)
+        if (hand) Pills.say("Listening\u2026", Recognise.HAND_FOR + 2)
         scopeR.launch {
             val (got, why) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Recognise.recognise(hand, forKey) }
             if (got == null) { if (hand) Pills.say(why); return@launch }
             val same = Recognise.around?.songTid == got.songTid
-            if (hand || !same) Pills.say("Recognised: ${got.title} \u2014 ${got.artist}", 4.0)
+            if (hand || !same) Pills.say("Recognised: ${got.title} \u00b7 ${got.artist}", 4.0)
             if (outside) {
                 Recognise.around = got
                 if (hand) np.show(NpMode.LYRICS)
@@ -807,9 +929,15 @@ private fun Screen() {
     fun micOk() = androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
         android.content.pm.PackageManager.PERMISSION_GRANTED
     LaunchedEffect(Unit) { Recognise.prepare(context) }
+    fun listenNow() {
+        if (Sends.held) { Recognise.continuous = false; Pills.say(Sends.HELD_SAYS, 4.0); return }
+        Sends.withSound { if (micOk()) hear(true) else askMic.launch(android.Manifest.permission.RECORD_AUDIO) }
+    }
     LaunchedEffect(Recognise.wanted) {
         if (Recognise.wanted == 0) return@LaunchedEffect
-        if (micOk()) hear(true) else askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+        // Taken at once: left standing, the press was heard again whenever this screen came back.
+        Recognise.wanted = 0
+        listenNow()
     }
     // Keep listening: the song heard is followed to its end (its last line,
     // where it has words), then the next one is listened for -- a few seconds
@@ -822,7 +950,7 @@ private fun Screen() {
         // Shazam does not know does not use up its limit.
         var misses = 0
         while (Recognise.continuous) {
-            if (!micOk()) { kotlinx.coroutines.delay(1000); continue }
+            if (!Sends.sound || !micOk()) { kotlinx.coroutines.delay(1000); continue }
             val a = Recognise.around
             val wait = if (a == null) 0.0 else heardEnd.value?.let { (it - a.at() + 2.0).coerceIn(0.0, 60.0) } ?: 45.0
             if (wait > 0) { kotlinx.coroutines.delay((wait * 1000).toLong()); continue }
@@ -835,7 +963,7 @@ private fun Screen() {
             if (!Recognise.continuous) break
             if (got != null) {
                 misses = 0
-                if (got.songTid != was) Pills.say("Now: ${got.title} \u2014 ${got.artist}", 4.0)
+                if (got.songTid != was) Pills.say("Now: ${got.title} \u00b7 ${got.artist}", 4.0)
                 Recognise.around = got
                 // The same song again (heard before its end): looked at again later.
                 if (got.songTid == was) kotlinx.coroutines.delay(30_000)
@@ -845,9 +973,9 @@ private fun Screen() {
             }
         }
     }
-    LaunchedEffect(set.recognise, queue.onAir?.uuid, reading?.tid) {
+    LaunchedEffect(set.recognise, Sends.sound, queue.onAir?.uuid, reading?.tid) {
         // A station playing something it gives no song for: listened to, now and then.
-        while (set.recognise && queue.onAir != null && reading?.tid?.startsWith("radio:") == true && micOk()) {
+        while (set.recognise && Sends.sound && !Sends.held && queue.onAir != null && reading?.tid?.startsWith("radio:") == true && micOk()) {
             hear(false)
             kotlinx.coroutines.delay((Recognise.ASK_GAP * 1000).toLong() + 11_000L)
         }
@@ -856,6 +984,7 @@ private fun Screen() {
     var devicesOpen by remember { mutableStateOf(false) }
     var sleepOpen by remember { mutableStateOf(false) }
     var speedOpen by remember { mutableStateOf(false) }
+    var keyOpen by remember { mutableStateOf(false) }
     queue.onSleepOther = { if (reading?.status == "Playing" && reading?.who != context.packageName) nowPlaying.toggle() }
     var gamePick by remember { mutableStateOf(false) }
     var game by remember { mutableStateOf<LyricGame?>(null) }
@@ -872,7 +1001,9 @@ private fun Screen() {
     }
     // The desktop's single keys, for a keyboard or a TV remote.
     val keys = remember { androidx.compose.ui.focus.FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { keys.requestFocus() } }
+    // On a TV the controls have the focus themselves: held here, the arrows would not leave it.
+    val tv = isTv()
+    LaunchedEffect(tv) { if (!tv) runCatching { keys.requestFocus() } }
     fun lineAround(step: Int): Double? {
         val starts = rows.filter { !it.background }.mapNotNull { it.start }.distinct().sorted()
         val here = shownAt()
@@ -885,6 +1016,8 @@ private fun Screen() {
     val other = remember { OtherControls(context) }
     DisposableEffect(other) { onDispose { other.release() } }
     LaunchedEffect(who) { other.follow(if (who.isEmpty() || own) null else nowPlaying.followedToken()) }
+    // The queue's own song, and never a radio station's: only the app's player says what it plays.
+    val sound = rememberSound(queue, queue.playing, own && np.open)
     val now = NowInfo(
         has = reading != null,
         title = reading?.meta?.title ?: "Nothing playing",
@@ -897,6 +1030,7 @@ private fun Screen() {
         playing = reading?.status == "Playing",
         cover = art.bitmap,
         palette = art.palette,
+        quality = if (set.showQuality) sound.said("  ") else "",
         waveOf = if (own && set.seekWave) queue.playing?.uri.orEmpty() else "",
         from = when {
             reading == null -> "Nothing playing"
@@ -914,7 +1048,7 @@ private fun Screen() {
     /** The mini player over other apps, this app sent to the back; the page that allows it first, where not yet allowed. */
     fun openMini() {
         if (!Floating.allowed(context)) {
-            Pills.say("Allow Mild Lyrics to appear on top, then open the mini player again", 5.0)
+            Pills.say("Allow it on top, then open it again", 5.0)
             runCatching { context.startActivity(Floating.grantIntent(context)) }
         } else {
             Floating.open(context)
@@ -927,6 +1061,7 @@ private fun Screen() {
         next = { if (!listen.holds("skip")) nowPlaying.next() },
         previous = { if (!listen.holds("skip")) nowPlaying.previous() },
         seek = seekPlayer,
+        canSeek = { nowPlaying.canSeek() },
         like = { reading?.let { likes.toggle(it.meta.title, it.meta.artist, it.meta.album) } },
         more = { moreOpen = true },
         quick = { tune = "timing" },
@@ -948,7 +1083,7 @@ private fun Screen() {
     }
     // After the focused field, not before it: the search box must get its
     // letters, and only what nothing else wanted is a shortcut.
-    Box(Modifier.fillMaxSize().focusRequester(keys).focusable().onKeyEvent { ev ->
+    Box(Modifier.fillMaxSize().then(if (tv) Modifier else Modifier.focusRequester(keys).focusable()).onKeyEvent { ev ->
         if (ev.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return@onKeyEvent false
         val k = ev.key
         val K = androidx.compose.ui.input.key.Key
@@ -956,18 +1091,18 @@ private fun Screen() {
             k == K.Spacebar || k == K.MediaPlayPause -> nowPlaying.toggle()
             k == K.N || k == K.MediaNext -> nowPlaying.next()
             k == K.P || k == K.MediaPrevious -> nowPlaying.previous()
-            k == K.DirectionDown && np.open -> lineAround(1)?.let { seekPlayer(it + total) }
-            k == K.DirectionUp && np.open -> lineAround(-1)?.let { seekPlayer(it + total) }
-            k == K.DirectionRight && np.open -> seekPlayer(clockNow.doubleValue + 5)
-            k == K.DirectionLeft && np.open -> seekPlayer((clockNow.doubleValue - 5).coerceAtLeast(0.0))
-            k == K.LeftBracket -> offsets.setSong(key, ((offsets.song(key) - if (ev.isShiftPressed) 0.01f else 0.05f) * 100).let { Math.round(it) / 100f })
-            k == K.RightBracket -> offsets.setSong(key, ((offsets.song(key) + if (ev.isShiftPressed) 0.01f else 0.05f) * 100).let { Math.round(it) / 100f })
-            k == K.Zero -> offsets.setSong(key, 0f)
+            k == K.DirectionDown && np.open && !tv -> lineAround(1)?.let { seekPlayer(it + total) }
+            k == K.DirectionUp && np.open && !tv -> lineAround(-1)?.let { seekPlayer(it + total) }
+            k == K.DirectionRight && np.open && !tv -> seekPlayer(clockNow.doubleValue + 5)
+            k == K.DirectionLeft && np.open && !tv -> seekPlayer((clockNow.doubleValue - 5).coerceAtLeast(0.0))
+            k == K.LeftBracket -> offsets.setSong(key, ((offsets.songNow(key, held) - if (ev.isShiftPressed) 0.01f else 0.05f) * 100).let { Math.round(it) / 100f }, held)
+            k == K.RightBracket -> offsets.setSong(key, ((offsets.songNow(key, held) + if (ev.isShiftPressed) 0.01f else 0.05f) * 100).let { Math.round(it) / 100f }, held)
+            k == K.Zero -> offsets.setSong(key, 0f, held)
             // Only where there is something to act on: with nothing playing,
             // S offered to save a file called "null - null.ttml".
             k == K.C && rows.isNotEmpty() -> copy(context, "lyrics", rows.filter { !it.background }.joinToString("\n") { it.text })
-            k == K.R && reading != null -> { reading?.tid?.let { lyrics.forgetTrack(it) }; held = null }
-            k == K.S && held?.body != null -> saveTtml.launch("${reading?.meta?.artist} - ${reading?.meta?.title}.ttml".replace('/', '_'))
+            k == K.R && reading != null -> { reading?.tid?.let { lyrics.reload(it) }; held = null }
+            k == K.S && held?.body != null -> saveTtml.pick(context, "${reading?.meta?.artist} - ${reading?.meta?.title}.ttml".replace('/', '_'))
             k == K.I && reading != null -> infoOpen = true
             k == K.L -> if (np.open && np.mode == NpMode.LYRICS) np.open = false else np.show(NpMode.LYRICS)
             k == K.F -> { np.show(NpMode.LYRICS); full = !full }
@@ -977,16 +1112,17 @@ private fun Screen() {
         true
     }) {
         val drawAs = if (set.reviewMarks && set.reviewRenderer != "keep") set.reviewRenderer else null
-        val calmNow = remember(context) { reducedMotion(context) }
+        val calmNow = calm(set)
         val creditFaces = rememberCreditFaces(held?.body, set.creditFaces)
-        val creditBlock = remember(held?.body, held?.from, set.creditFaces) { creditRows(held?.body, held?.from ?: "", set.creditFaces) }
-        val motion = rememberMotionCover(set.motionArt && Power.kept(set.batteryMotionArt), reading?.meta?.artist ?: "", reading?.meta?.album ?: "",
+        val creditBlock = remember(held?.body, held?.from, set.creditFaces, Faces.gone) { creditRows(held?.body, held?.from ?: "", set.creditFaces, Faces.gone) }
+        val motion = rememberMotionCover(set.motionArt && !Sends.held && !calmNow && Power.kept(set.batteryMotionArt), reading?.meta?.artist ?: "", reading?.meta?.album ?: "",
                                          reading?.meta?.title ?: "")
+        var onWords by remember { mutableStateOf(false) }
         Shell(
             nav = nav, np = np, set = set, queue = queue, kinds = kinds, likes = likes, offsets = offsets,
             now = now, act = act, full = full, canRead = canRead, canFollow = allowed,
             onAllowLibrary = { if (mayRead()) canRead = true else askAudio.launch(audioPermission) },
-            onAllowFollow = { context.startActivity(nowPlaying.grantIntent()) },
+            onAllowFollow = { context.show(nowPlaying.grantIntent()) },
             background = {
                 // Its own frame clock: only the background re-runs with it.
                 val moving = if (Power.kept(set.batteryMotion)) set.bgMotion else 0f
@@ -1003,7 +1139,7 @@ private fun Screen() {
                 }
                 Box(Modifier.fillMaxSize().graphicsLayer {
                     // The wall swells on the beat (`beat_energy`, Beat response).
-                    val g = 1f + 0.035f * vizSwell
+                    val g = 1f + 0.035f * if (vizWall) vizSwell else 0f
                     scaleX = g; scaleY = g
                 }) {
                 Background(
@@ -1016,18 +1152,19 @@ private fun Screen() {
                     kawarp = KawarpLook(set.kawarpBlur, set.kawarpWarp, set.kawarpSaturation, set.kawarpScale),
                 )
                 }
-                if (vizWant) VizLayer(vizFeed.beat, { clock.position() }, reading?.status == "Playing", set, art.palette,
-                                      motion = if (calmNow) 0f else moving, onSwell = { vizSwell = it })
+                if (vizWall) VizLayer(vizFeed.beat, { clock.position() }, reading?.status == "Playing", set, art.palette,
+                                      motion = if (calmNow) 0f else moving, song = reading?.tid.orEmpty(), onSwell = { vizSwell = if (calmNow) 0f else it })
+                if (set.vignette) Vignette(set.trueBlack)
             },
             lyrics = { m ->
                 Box(m) {
                 Column(Modifier.fillMaxSize()) {
                     if (saying.isNotEmpty()) EmptyLyrics(saying, why, whyMore,
-                        offline = reading != null && !looking && got != null,
+                        offline = reading != null && (Sends.held || !looking && got != null),
                         onSources = { full = false; np.open = false; nav.tab = Tab.SETTINGS; nav.settingsPage = "sources" },
                         onSearch = { searching = true },
-                        onRetry = { reading?.tid?.let { lyrics.forgetTrack(it) }; held = null },
-                        onImport = { importFile.launch(arrayOf("*/*")) },
+                        onRetry = { reading?.tid?.let { lyrics.reload(it) }; held = null },
+                        onImport = { importFile.pick(context, arrayOf("*/*")) },
                         onWrite = { editing = true })
                     else Box(Modifier.fillMaxSize()) {
                     LyricColumn(game?.let { g -> remember(rows, g) { g.masked(rows) } } ?: rows, shownAt(), set, art.palette,
@@ -1036,28 +1173,40 @@ private fun Screen() {
                         // The clock only moves where the player took the command: a
                         // session that ignores a seek would leave the words somewhere the
                         // song is not.
-                        onSeek = { at -> seekPlayer(at + total) },
+                        onSeek = { at ->
+                            tappedFrom[0] = clock.position() to (reading?.status == "Playing")
+                            seekPlayer(at + total)
+                        },
                         onToggle = { nowPlaying.toggle() },
+                        // Said outright: a player still loading after the jump does not count as playing, and a
+                        // toggle would have it play.
+                        onToggleBack = { tappedFrom[0]?.let { (from, on) -> seekPlayer(from); nowPlaying.setPlaying(!on) } },
                         onLongPress = { _, text -> if (text.isNotBlank()) lineOpen = text },
-                        creditFaces = creditFaces, renderer = drawAs)
+                        creditFaces = creditFaces, renderer = drawAs, plate = onWords)
                     game?.let { g ->
                         GameCard(g, shownAt, reading?.status == "Playing", reading?.tid.orEmpty(),
                                  canWait = true, pause = { nowPlaying.toggle() },
                                  onEnd = { said ->
                                      val t = reading?.meta?.title.orEmpty(); val a = reading?.meta?.artist.orEmpty()
                                      val record = best.put(t, a, g.mode, g.score)
-                                     Pills.say(if (record) "$said \u00b7 a new best" else said, 4.0)
+                                     Pills.say(if (record) "New best: ${g.score} points" else said, 4.0)
                                      game = null
                                  }, modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter).imePadding())
                     }
                     }
                 }
-                // The desktop's debug overlay, top left of the words.
-                if (set.debug != "off") DebugHud(set.debug, held, reading, set, total, outDelay, rows.size,
-                                                 Modifier.align(androidx.compose.ui.Alignment.TopStart))
+                if (game == null) UpNextPill(set, reading?.tid.orEmpty(), reading?.meta?.length ?: 0.0, reading?.status == "Playing",
+                                             { clock.position() }) { nextSong(queue, connect, own) }
                 }
             },
+            // The desktop's debug overlay, top left of the words -- over them, not under their fade.
+            hud = { m -> if (set.debug != "off") DebugHud(set.debug, held, reading, set, total, outDelay, rows.size, m) },
             motion = motion,
+            coverViz = if (!vizCover) null else { m ->
+                CoverViz(vizFeed.beat, { clock.position() }, reading?.status == "Playing", set, art.palette,
+                         motion = if (calmNow) 0f else if (Power.kept(set.batteryMotion)) set.bgMotion else 0f,
+                         song = reading?.tid.orEmpty(), modifier = m)
+            },
             reviewCount = if (set.reviewMarks) marks.size else -1,
             onReview = { reviewOpen = true },
             page = run {
@@ -1118,6 +1267,7 @@ private fun Screen() {
             },
             onSourcesChanged = forgetAnswers,
             onSetup = { set.onboarded = false; onboarded = false },
+            onWords = { onWords = it },
         )
     }
 
@@ -1132,14 +1282,18 @@ private fun Screen() {
             val r = widgetSong
             val line = widgetRows.getOrNull(focusIndex(widgetRows, at, 0.0))?.text.orEmpty()
             line to r?.meta
-        }.collect { (line, meta) ->
-            LineWidget.push(context, line.ifEmpty { meta?.title ?: "Nothing playing" },
-                            if (meta == null) "Mild Lyrics" else "${meta.artist} — ${meta.title}")
+        }.distinctUntilChanged().collect { (line, meta) ->
+            // Off the drawing thread: the widget's ids, intent and update are each a call into the
+            // system, made at every line change (with no widget placed, too).
+            val song = if (meta == null) "Mild Lyrics" else "${meta.artist} · ${meta.title}"
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { LineWidget.push(context, line.ifEmpty { meta?.title ?: "Nothing playing" }, song) }
+            }
         }
     }
 
     tune?.let { half ->
-        val panel = @Composable { LyricsPanel(set, offsets, key, half, onGestures = { tune = null; gesturesOpen = true }) { tune = null } }
+        val panel = @Composable { LyricsPanel(set, offsets, key, half, onGestures = { tune = null; gesturesOpen = true }, held = held) { tune = null } }
         if (np.open) DarkOverCover(panel) else panel()
     }
     if (reviewOpen) ReviewSheet(marks, onJump = { at -> seekPlayer(at + total) }) { reviewOpen = false }
@@ -1158,6 +1312,10 @@ private fun Screen() {
     }
     if (sleepOpen) SleepDialog(queue) { sleepOpen = false }
     if (castOpen) CastPicker { castOpen = false }
+    // A link shared from another player: Search opens it.
+    LaunchedEffect(Pasted.shared) {
+        if (Pasted.shared != null) { full = false; np.open = false; nav.tab = Tab.SEARCH }
+    }
     ListenAlong.offered?.let { link ->
         // A link never joins by itself: the invite is asked about first.
         MildDialog("Listen along?", "Listen along", onConfirm = {
@@ -1181,9 +1339,10 @@ private fun Screen() {
         full = false; np.open = false; nav.tab = Tab.SETTINGS; nav.settingsPage = "Mild Connect"
     }) { devicesOpen = false }
     if (speedOpen) SpeedDialog(queue) { speedOpen = false }
+    if (keyOpen) KeyDialog(queue) { keyOpen = false }
     if (gamePick) {
         val t = reading?.meta?.title.orEmpty(); val a = reading?.meta?.artist.orEmpty()
-        MildDialog("Lyric game", "Close", onConfirm = { gamePick = false }, onDismiss = { gamePick = false },
+        MildDialog("Lyric game", "Close", cancel = "", onConfirm = { gamePick = false }, onDismiss = { gamePick = false },
                    note = "Gaps: type the blanked words as they are sung; the song waits at a missed one. Type along: every word, in time.") {
             Column {
                 for (mode in Games.MODES) {
@@ -1200,7 +1359,9 @@ private fun Screen() {
     lineOpen?.let { line ->
         val row = rows.firstOrNull { it.text == line }
         LineSheet(line, LineActions(
-            onShare = {
+            onShare = share@{
+                // Its terms: shown, never handed out as a picture (the desktop's `spicy_kept`).
+                if (spicyMade(held?.body)) { Pills.say("Spicy Lyrics syncs can't be shared"); return@share }
                 val bmp = ShareLine.image(line, reading?.meta?.title ?: "", reading?.meta?.artist ?: "",
                                           art.bitmap, art.palette.map { it.toArgbInt() })
                 ShareLine.send(context, bmp, line, reading?.meta?.title ?: "", reading?.meta?.artist ?: "")
@@ -1223,7 +1384,7 @@ private fun Screen() {
         ), onClose = { lineOpen = null })
     }
     if (infoOpen) SongInfo(reading?.meta?.title ?: "", reading?.meta?.artist ?: "",
-                           reading?.meta?.album ?: "", held, onClose = { infoOpen = false },
+                           reading?.meta?.album ?: "", held, sound.said(" \u00b7 ", full = true), onClose = { infoOpen = false },
                            card = {
                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                    lyrics.cardFor(reading?.meta?.title ?: "", reading?.meta?.artist ?: "",
@@ -1233,7 +1394,8 @@ private fun Screen() {
     if (searching && reading != null) ManualSearch(
         lyrics.aliasOf(reading!!.tid ?: "")?.first ?: reading!!.meta.title,
         lyrics.aliasOf(reading!!.tid ?: "")?.second ?: reading!!.meta.artist,
-        onSearch = { t, a -> reading?.tid?.let { lyrics.searchAs(it, t, a) }; held = null },
+        lyrics.handOf(reading!!.tid ?: "")?.let { "https://open.spotify.com/track/$it" } ?: "",
+        onSearch = { t, a, sp -> reading?.tid?.let { lyrics.searchAs(it, t, a, sp) }; held = null },
         onClose = { searching = false })
 
     // Everything that is not the song, one tap away and nowhere near the
@@ -1252,6 +1414,10 @@ private fun Screen() {
             onAlbum = { full = false; np.open = false; openAlbum(nav, queue, meta?.album.orEmpty(), meta?.artist.orEmpty()) },
             onSongPage = { full = false; np.showSong() },
             onQueue = { np.show(NpMode.QUEUE) },
+            onPlaylist = {
+                if (meta != null) PlaylistMenu.adding = listOf((if (own) queue.playing?.let { it.ref(queue.artOf(it)) } else null)
+                    .let { it ?: SongRef(meta.title, meta.artist, meta.album, meta.art.ifEmpty { null }, meta.length) }.listSong(queue))
+            },
             onShareSong = {
                 val text = listOfNotNull(meta?.title, meta?.artist).filter { it.isNotBlank() }.joinToString(" \u2014 ")
                 context.startActivity(android.content.Intent.createChooser(
@@ -1269,14 +1435,20 @@ private fun Screen() {
             hasWords = rows.isNotEmpty(), hasDoc = held?.doc != null,
             onEdit = { if (reading != null) editing = true },
             onSearch = { searching = true },
-            onReload = { reading?.tid?.let { lyrics.forgetTrack(it) }; held = null },
+            onReload = { reading?.tid?.let { lyrics.reload(it) }; held = null },
             onCopyAll = { copy(context, "lyrics", rows.filter { !it.background }.joinToString("\n") { it.text }) },
-            onSave = { saveTtml.launch("${meta?.artist} - ${meta?.title}.ttml".replace('/', '_')) },
-            onImport = { importFile.launch(arrayOf("*/*")) },
+            onSave = { saveTtml.pick(context, "${meta?.artist} - ${meta?.title}.ttml".replace('/', '_')) },
+            onImport = { importFile.pick(context, arrayOf("*/*")) },
             reviewCount = if (set.reviewMarks) marks.size else 0, onReview = { reviewOpen = true },
             maker = maker, preferred = preferred, refused = refused, onPrefer = onPrefer, onRefuse = onRefuse,
             mode = set.renderer, onLook = { tune = "look" },
             onTiming = { tune = "timing" }, onGestures = { gesturesOpen = true },
+            fileWords = reading?.tid?.takeIf { !set.fileFirst && lyrics.fileHasWords(it) }?.let { tid ->
+                val chosen = lyrics.fileChosen(tid)
+                MenuEntry(Icons.music, if (chosen) "Use the sources' lyrics" else "Use the file's own lyrics", null) {
+                    lyrics.chooseFile(tid, !chosen); held = null
+                }
+            },
             extras = buildList {
                 add(MenuEntry(Icons.devices, "Devices", if (connect.paired) connect.session.said() else "Mild Connect: play on your computer") { devicesOpen = true })
                 add(MenuEntry(Icons.clock, "Sleep timer", sleepSaid(queue)) { sleepOpen = true })
@@ -1285,12 +1457,17 @@ private fun Screen() {
                 })
                 add(MenuEntry(Icons.mini, "Mini player", "The words over other apps") { openMini() })
                 if (reading?.who == context.packageName || reading == null)
-                    add(MenuEntry(Icons.speaker, "Play on a speaker or TV", "Cast") { castOpen = true })
+                    add(MenuEntry(Icons.speaker, "Play on a speaker or TV", LanSpeakers.now?.let { "On ${it.name}" } ?: "Cast, DLNA, Sonos") { castOpen = true })
                 add(MenuEntry(Icons.search, "What's this song?", "Listen with the microphone and ask Shazam") {
-                    if (micOk()) hear(true) else askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+                    listenNow()
                 })
-                if (reading?.who == context.packageName)
+                if (reading?.who == context.packageName) {
                     add(MenuEntry(Icons.sliders, "Speed", "%.2f\u00d7".format(queue.rate)) { speedOpen = true })
+                    add(MenuEntry(Icons.sliders, "Song key", keySaid(queue.songKey)) { keyOpen = true })
+                }
+                add(MenuEntry(Icons.sliders, "Sound", fxSaid(Fx.get(context))) {
+                    full = false; np.open = false; nav.tab = Tab.SETTINGS; nav.settingsPage = "Sound"
+                })
                 if (rows.any { it.start != null }) add(MenuEntry(Icons.pencil, if (game != null) "End the game" else "Lyric game",
                     if (game != null) null else "Type the words as they are sung") {
                     if (game != null) game = null else gamePick = true
@@ -1318,7 +1495,7 @@ private fun Screen() {
  * `lyricsplus`, `local` -- are skipped rather than complained about: the
  * string is the desktop's and is written by the same settings file.
  */
-private fun sourcesFrom(set: Settings): List<lyrics.sources.Source> {
+fun sourcesFrom(set: Settings): List<lyrics.sources.Source> {
     val byId = lyrics.sources.Source.entries.associateBy { it.id }
     // The order the settings show: Spicy first and Kuwo after QQ where a
     // saved order predates them.
@@ -1350,7 +1527,7 @@ data class CreditBlock(val rows: List<String> = emptyList(),
  * came from, and who timed it -- in that order, as `credit_rows` has it.
  */
 private fun creditRows(body: kotlinx.serialization.json.JsonObject?,
-                       from: String, faces: Boolean = false): CreditBlock {
+                       from: String, faces: Boolean = false, gone: Set<String> = emptySet()): CreditBlock {
     if (body == null) return CreditBlock()
     val out = mutableListOf<String>()
     val links = mutableListOf<List<Pair<String, String>>>()
@@ -1358,10 +1535,7 @@ private fun creditRows(body: kotlinx.serialization.json.JsonObject?,
     val doc = lyrics.document.payload(body)
     fun mark(k: String) = (doc[k] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
     val gap = if (faces) lyrics.render.FACE_GAP else ""
-    val writers = (doc["SongWriters"] as? kotlinx.serialization.json.JsonArray)
-        .orEmpty().mapNotNull {
-            (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
-        }.filter { it.isNotEmpty() }
+    val writers = lyrics.sources.writersOf(body)
     if (writers.isNotEmpty()) row(writers.joinToString(", "))
     // Unison asks to be named in full rather than by label, its line pointing
     // at the song's page there; the desktop honours that in `credit_rows`
@@ -1371,14 +1545,14 @@ private fun creditRows(body: kotlinx.serialization.json.JsonObject?,
     if (uni) {
         val by = credited(doc).first.firstOrNull()
         if (by != null && by.url.isNotEmpty())
-            row(UNISON_CREDIT + UNISON_BY + by.name + (if (by.avatar.isNotEmpty()) gap else ""),
+            row(UNISON_CREDIT + UNISON_BY + by.name + (if (by.avatar.isNotEmpty() && by.avatar !in gone) gap else ""),
                 listOf(unison, by.name to by.url))
         else { uni = false; row(UNISON_CREDIT, listOf(unison)) }
     } else if (from.isNotEmpty()) {
         row(from, if (from == "amll-ttml-db") listOf(from to AMLL_DB) else emptyList())
         if (mark("_via").startsWith("Unison")) row(UNISON_CREDIT, listOf(unison))
     }
-    madeBy(if (uni) kotlinx.serialization.json.JsonObject(doc - "_maker") else doc, gap)?.let { (text, hot) -> row(text, hot) }
+    madeBy(if (uni) kotlinx.serialization.json.JsonObject(doc - "_maker") else doc, gap, gone)?.let { (text, hot) -> row(text, hot) }
     return CreditBlock(out, links)
 }
 
@@ -1396,18 +1570,35 @@ private const val AMLL_DB = "https://github.com/amll-dev/amll-ttml-db"
  * nobody else named they are who made it, and "uploaded by" credits them for
  * less than they did.
  */
-private fun madeBy(doc: kotlinx.serialization.json.JsonObject, gap: String = ""): Pair<String, List<Pair<String, String>>>? {
+/**
+ * Which sync this is, as the desktop's `sync_origin` names it: where it came
+ * from and who made it -- "Spicy Lyrics · community | Made by gc". The PC's
+ * track offsets are kept under it.
+ */
+internal fun syncOrigin(held: Lyrics.Held): String {
+    val by = madeBy(lyrics.document.payload(held.body))?.first.orEmpty()
+    return listOf(held.from, by).filter { it.isNotEmpty() }.joinToString(" | ")
+}
+
+internal fun madeBy(doc: kotlinx.serialization.json.JsonObject, gap: String = "", gone: Set<String> = emptySet()): Pair<String, List<Pair<String, String>>>? {
     val (makers, uploaders) = credited(doc)
     // Room for a face after every name that has one, as `made_by_linked` keeps it.
-    fun names(ps: List<Credited>) = ps.joinToString(", ") { it.name + (if (it.avatar.isNotEmpty()) gap else "") }
+    fun names(ps: List<Credited>) = ps.joinToString(", ") { it.name + (if (it.avatar.isNotEmpty() && it.avatar !in gone) gap else "") }
     val bits = mutableListOf<String>()
     if (makers.isNotEmpty()) bits.add("Made by " + names(makers))
     if (uploaders.isNotEmpty())
         bits.add((if (makers.isEmpty()) "Made by " else "Uploaded by ") + names(uploaders))
-    val links = (makers + uploaders).filter { it.url.isNotEmpty() }.map { it.name to it.url }
+    var links = (makers + uploaders).filter { it.url.isNotEmpty() }.map { it.name to it.url }
     val words = (doc["_words_by"] as? kotlinx.serialization.json.JsonPrimitive)
         ?.content?.trim().orEmpty()
-    if (words.isNotEmpty()) bits.add(words)
+    if (words.isNotEmpty()) {
+        bits.add(words)
+        // The Genius names in it go to their pages.
+        links = links + (doc["_words_links"] as? kotlinx.serialization.json.JsonArray).orEmpty().mapNotNull { one ->
+            val two = (one as? kotlinx.serialization.json.JsonArray)?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+            two?.takeIf { it.size == 2 && it[0].isNotEmpty() && it[1].startsWith("https://genius.com/") }?.let { it[0] to it[1] }
+        }
+    }
     return bits.takeIf { it.isNotEmpty() }?.let { it.joinToString(" \u00b7 ") to links }
 }
 
@@ -1428,17 +1619,18 @@ private fun UiColor.toArgbInt(): Int = android.graphics.Color.argb(
 private fun EmptyLyrics(saying: String, why: String, more: String, offline: Boolean, onSources: () -> Unit,
                         onSearch: () -> Unit, onRetry: () -> Unit, onImport: () -> Unit, onWrite: () -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(androidx.compose.foundation.rememberScrollState())
-        .padding(start = 16.dp, end = 16.dp, top = 72.dp)) {
+        .padding(start = 16.dp, end = 16.dp, top = if (sideways()) 20.dp else 72.dp)) {
         Text(saying, color = Mild.INK, fontSize = 28.sp, fontWeight = FontWeight.Black, lineHeight = 32.sp)
         if (why.isNotEmpty()) Text(why, color = Mild.INK.copy(alpha = 0.75f), fontSize = 15.sp, fontWeight = FontWeight.Medium,
              lineHeight = 21.sp, modifier = Modifier.padding(top = 10.dp, bottom = 18.dp))
         if (!offline) return@Column
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (Sends.held) Box(Modifier.padding(top = 18.dp)) { DarkButton("Choose…", { Sends.ask() }) }
+        else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             DarkButton("Choose sources", onSources)
             DarkButton("Search by hand", onSearch)
         }
         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            DarkButton("Try again", onRetry, quiet = true)
+            if (!Sends.held) DarkButton("Try again", onRetry, quiet = true)
             DarkButton("Import a file", onImport, quiet = true)
             DarkButton("Write them", onWrite, quiet = true)
         }
@@ -1482,7 +1674,9 @@ private fun DarkOverCover(content: @Composable () -> Unit) {
     androidx.compose.runtime.CompositionLocalProvider(lyrics.viewer.LocalInkLight provides false) {
         MaterialTheme(colorScheme = darkColorScheme(), typography = MaterialTheme.typography) {
             androidx.compose.runtime.CompositionLocalProvider(
-                androidx.compose.material3.LocalContentColor provides UiColor.White) { content() }
+                androidx.compose.material3.LocalContentColor provides UiColor.White,
+                // The theme brings its own indication; a remote keeps its ring.
+                LocalIndication provides if (isTv()) TvRing else LocalIndication.current) { content() }
         }
     }
 }
@@ -1492,3 +1686,10 @@ private fun DarkOverCover(content: @Composable () -> Unit) {
 internal fun sameButClock(a: Reading?, b: Reading?): Boolean =
     if (a == null || b == null) a === b
     else a.copy(pos = 0.0, at = 0.0, volume = null) == b.copy(pos = 0.0, at = 0.0, volume = null)
+
+/** The song after this one, from whichever queue plays: the device paired with this phone, or this app's own. */
+private fun nextSong(queue: Queue, connect: ConnectHost, own: Boolean): NextSong? {
+    connect.playing()?.let { p -> return p.queue.firstOrNull()?.let { NextSong(it.title, it.artist, it.album, "", it.art) } }
+    if (!own || queue.sleepEnd) return null
+    return queue.following?.let { NextSong(it.title, it.artist, it.album, it.uri, queue.artOf(it).orEmpty()) }
+}

@@ -1,5 +1,6 @@
 package lyrics.player
 
+import lyrics.document.writeWhole
 import android.content.Context
 import android.net.Uri
 import org.json.JSONObject
@@ -105,7 +106,7 @@ class Analysis(context: Context) {
             val root = JSONObject()
             for ((id, f) in known) root.put(id.toString(), JSONObject()
                 .put("tempo", f.tempo).put("loudness", f.loudness).put("sure", f.sure))
-            file.writeText(root.toString())
+            file.writeWhole(root.toString())
             dirty = false
         }
     }

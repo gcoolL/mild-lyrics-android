@@ -26,8 +26,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 26
         targetSdk = 36
-        versionCode = 24
-        versionName = "1.0.01"
+        versionCode = 25
+        versionName = "1.0.1"
     }
 
     buildFeatures { compose = true }
@@ -99,6 +99,7 @@ dependencies {
     implementation(project(":feature:editor"))
     implementation(project(":player"))
     implementation(project(":core:sources"))
+    implementation(project(":core:tags"))
     implementation(project(":core:connect"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // The Compose runtime has to match the Compose COMPILER, which is tied to

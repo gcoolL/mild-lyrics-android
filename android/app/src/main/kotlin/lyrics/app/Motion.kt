@@ -1,5 +1,6 @@
 package lyrics.app
 
+import lyrics.document.writeWhole
 import android.content.Context
 import android.view.TextureView
 import androidx.compose.runtime.*
@@ -139,6 +140,18 @@ object Motion {
         .getOrDefault(JSONObject()).also { memo = it }
 
     /** The stream for a record, remembered; "" for none. Blocking. */
+    /** The song a motion cover is for, as [rememberMotionCover] and the cover's colours both name it. */
+    fun songKey(artist: String, album: String, title: String) = key(artist) + "|" + key(album.ifBlank { title })
+
+    /** The colours of the motion cover showing, for the song it is for. */
+    var palette by androidx.compose.runtime.mutableStateOf<Pair<String, List<androidx.compose.ui.graphics.Color>>?>(null)
+        private set
+
+    fun paletteFor(song: String, frame: android.graphics.Bitmap) {
+        val p = runCatching { lyrics.viewer.paletteOf(frame) }.getOrNull() ?: return
+        palette = song to p
+    }
+
     fun find(ctx: Context, artist: String, album: String, title: String): String {
         val k = key(artist) + "|" + key(album.ifBlank { title })
         synchronized(this) {
@@ -152,7 +165,7 @@ object Motion {
         val url = if (master.isEmpty()) "" else variant(master)
         synchronized(this) {
             memo(ctx).put(k, JSONObject().put("url", url).put("at", System.currentTimeMillis()))
-            runCatching { memoFile(ctx).writeText(memo(ctx).toString()) }
+            runCatching { memoFile(ctx).writeWhole(memo(ctx).toString()) }
         }
         return url
     }
@@ -171,6 +184,7 @@ object Motion {
 @Composable
 fun rememberMotionCover(on: Boolean, artist: String, album: String, title: String): (@Composable (Modifier) -> Unit)? {
     val ctx = LocalContext.current
+    val songKey = Motion.songKey(artist, album, title)
     // Keyed on the title too: other players often send no album, and the
     // next song by the same artist kept the last one's video.
     val record = album.ifBlank { title }
@@ -201,6 +215,15 @@ fun rememberMotionCover(on: Boolean, artist: String, album: String, title: Strin
         val l = object : Player.Listener {
             override fun onVideoSizeChanged(v: androidx.media3.common.VideoSize) {
                 if (v.width > 0 && v.height > 0) aspect = v.width * v.pixelWidthHeightRatio / v.height
+            }
+            // The colours off the video itself once it shows: the still cover's are often another
+            // picture's (another crop, another edition), and the background and visualiser kept them.
+            override fun onRenderedFirstFrame() {
+                val tv = shown.lastOrNull() ?: return
+                tv.postDelayed({
+                    val frame = runCatching { tv.getBitmap(96, 96) }.getOrNull() ?: return@postDelayed
+                    Motion.paletteFor(songKey, frame)
+                }, 250)
             }
         }
         player.addListener(l)

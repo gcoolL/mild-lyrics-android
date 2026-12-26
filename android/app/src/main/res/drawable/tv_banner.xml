@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The TV home screen's strip: 320x180dp, the app's own mark over its wash
+  (the same three spots the wallpaper draws, dimmed to a ground).
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <path android:fillColor="#1B1420" android:pathData="M0 0h320v180H0z" />
+    <path android:fillColor="#F6B3AE" android:fillAlpha="0.10"
+        android:pathData="M-10,50a70,70 0 1,0 140,0a70,70 0 1,0 -140,0" />
+    <path android:fillColor="#7ED39A" android:fillAlpha="0.07"
+        android:pathData="M180,130a80,80 0 1,0 160,0a80,80 0 1,0 -160,0" />
+    <path android:fillColor="#B4322D" android:fillAlpha="0.09"
+        android:pathData="M150,30a50,50 0 1,0 100,0a50,50 0 1,0 -100,0" />
+    <group android:scaleX="1.9" android:scaleY="1.9" android:translateX="57.4" android:translateY="-12.6">
+        <path android:fillColor="#EAEAEA"
+            android:pathData="M26 68.55V39.45H31.93L42.76 55.31H40.18L50.98 39.45H56.9V68.55H48.81V52.86L49.99 53.18L44.07 61.68H38.84L32.95 53.18L34.09 52.86V68.55ZM61.73 68.55V39.45H69.9V68.55ZM68.39 68.55V61.6H82V68.55Z" />
+    </group>
+</vector>

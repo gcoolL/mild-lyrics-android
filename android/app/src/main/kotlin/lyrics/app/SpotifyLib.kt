@@ -80,6 +80,8 @@ object SpotifyLib {
         val p = partner(ctx)
         val data = p.query("home", buildJsonObject {
             put("timeZone", java.util.TimeZone.getDefault().id); put("sp_t", ""); put("facet", ""); put("sectionItemsLimit", 10)
+            // Required since 2026-11 (HTTP 400 "missing variable $homeEndUserIntegration"); the desktop sends the same.
+            put("homeEndUserIntegration", "INTEGRATION_WEB_PLAYER")
         })
         if (data == null) { Log.w("MildLyrics", "spotify home: ${p.lastFault}"); return@kept null }
         val sections = mutableListOf<SpShelf>()
@@ -225,7 +227,9 @@ object SpotifyLib {
              list: List<SpTrack>, at: Int, active: Boolean): String? {
         val t = list.getOrNull(at) ?: return null
         val main = android.os.Handler(android.os.Looper.getMainLooper())
-        queue.localNamed(t.title, t.artist)?.let { local -> main.post { queue.play(local) }; return null }
+        val local = queue.localNamed(t.title, t.artist)
+        if (Offline.now && local == null && !Offline.spotifyPlays && Offline.away(Offline.named(t.title, t.artist, t.length)))
+            return "Not on this phone, and you're offline"
         val installed = runCatching { ctx.packageManager.getPackageInfo(SPOTIFY, 0); true }.getOrDefault(false)
         val session = nowPlaying.sessions().firstOrNull { it.packageName == SPOTIFY }
         val here = when (playIn) {
@@ -233,6 +237,8 @@ object SpotifyLib {
             "Spotify" -> !installed && session == null
             else -> active || (!installed && session == null)
         }
+        // The phone's own file: with the rest of its list where the list plays here too, else alone.
+        if (local != null && !here) { main.post { queue.play(local) }; return null }
         if (!here && t.uri.startsWith("spotify:")) {
             if (session != null && runCatching { session.transportControls.playFromUri(Uri.parse(t.uri), null); true }.getOrDefault(false))
                 return null
@@ -249,6 +255,6 @@ object SpotifyLib {
         session?.let { runCatching { it.transportControls.pause() } }
         val named = list.map { Queue.Named(it.title, it.artist, it.album, it.length, it.art) }
         main.post { queue.playNamed(named, at) }
-        return if (playIn == "Spotify") "Spotify isn't on this phone: playing it in Mild Lyrics" else null
+        return if (playIn == "Spotify") "Playing here, Spotify isn't installed" else null
     }
 }

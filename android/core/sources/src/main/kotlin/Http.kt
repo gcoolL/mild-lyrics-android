@@ -1,7 +1,9 @@
 package lyrics.sources
 
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -25,6 +27,12 @@ const val TIMEOUT = 8.0
 
 /** A header a provider sets to ask for the patient client (big downloads); never sent. */
 const val PATIENT = "X-Mild-Patient"
+
+/**
+ * A header a provider sets to be told of a failure instead of having it filed against it: the reply's
+ * status is then 0, with the reason under this name. Never sent.
+ */
+const val QUIET = "X-Mild-Quiet"
 
 /** A 404 is an answer: they do not have this song. Nobody is blamed for it. */
 val MISSED = setOf(404)
@@ -62,6 +70,9 @@ class Walk(
     /** When the walk as a whole gives up, in wall-clock ms; 0 for never. */
     @Volatile var deadline = 0L
 
+    /** Whether this walk is for a song not on screen (fetch-ahead): Spicy keeps its reserve from it. */
+    @Volatile var background = false
+
     /** Whether this walk is still wanted. True where nobody said. */
     fun walking(): Boolean {
         if (deadline > 0 && System.currentTimeMillis() > deadline) return false
@@ -90,6 +101,9 @@ class Walk(
         val name = who.ifEmpty { whom }
         if (name.isNotEmpty()) faults.putIfAbsent(name, why)
     }
+
+    /** Sources not waited for, a better answer being in: whatever their cut-off requests say is no fault. */
+    val cut: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /** Seconds each source took to answer, for the debug overlay and the report (the desktop's TRACE.asked). */
     val took: MutableMap<String, Double> = java.util.concurrent.ConcurrentHashMap()
@@ -127,6 +141,20 @@ interface Http {
      */
     fun fetch(url: String, headers: Map<String, String> = emptyMap()): Reply? =
         get(url, "application/json", headers)?.let { Reply(200, it, emptyMap()) } ?: Reply(404, null, emptyMap())
+
+    /**
+     * A POST and its full reply, whatever the status -- the Spicy Lyrics
+     * relay is asked this way. Null when it could not be made at all; a test
+     * double that does not know it cannot reach the relay.
+     */
+    fun post(url: String, body: ByteArray, type: String = "application/json",
+             headers: Map<String, String> = emptyMap()): Reply? = null
+
+    /** File a failure against whoever the walk is asking, for one no single request shows. */
+    fun blame(why: String) {}
+
+    /** Whether the walk this asks for is still wanted. */
+    val wanted: Boolean get() = true
 }
 
 /** One short line for what a request did instead of answering. */
@@ -219,28 +247,37 @@ class OkHttp(private val walk: Walk, client: OkHttpClient? = null) : Http {
     override fun fetch(url: String, headers: Map<String, String>): Reply? =
         exchange(url, "application/json", headers)
 
+    override fun post(url: String, body: ByteArray, type: String, headers: Map<String, String>): Reply? =
+        exchange(url, headers["Accept"] ?: "application/json", headers, body to type)
+
+    override fun blame(why: String) = walk.blame(why)
+    override val wanted: Boolean get() = walk.walking()
+
     /** One request, gated and hushed. Null when it could not be made at all. */
-    private fun exchange(url: String, accept: String, headers: Map<String, String>): Reply? {
+    private fun exchange(url: String, accept: String, headers: Map<String, String>,
+                         send: Pair<ByteArray, String>? = null): Reply? {
         if (!walk.walking()) return null
         val host = hostOf(url)
-        Hush.left(host).takeIf { it > 0 }?.let {
-            walk.blame("$host asked to wait; ${it.toInt()}s left")
+        fun failed(why: String): Reply? {
+            if (QUIET in headers) return Reply(0, null, mapOf(QUIET to why))
+            walk.blame(why)
             return null
         }
+        Hush.left(host).takeIf { it > 0 }?.let { return failed("$host asked to wait; ${it.toInt()}s left") }
         val g = Net.gate(url)
         g.acquire()
         try {
             if (!walk.walking()) return null
             // Checked again once through the gate: a sibling request may have
             // been refused while this one waited its turn.
-            Hush.left(host).takeIf { it > 0 }?.let {
-                walk.blame("$host asked to wait; ${it.toInt()}s left")
-                return null
-            }
+            Hush.left(host).takeIf { it > 0 }?.let { return failed("$host asked to wait; ${it.toInt()}s left") }
             val req = Request.Builder().url(url)
                 .header("User-Agent", UA)
                 .header("Accept", accept)
-                .apply { headers.forEach { (k, v) -> if (k != PATIENT) header(k, v) } }
+                .apply { headers.forEach { (k, v) -> if (k != PATIENT && k != QUIET) header(k, v) } }
+                .apply {
+                    if (send != null) post(send.first.toRequestBody(send.second.toMediaTypeOrNull()))
+                }
                 .build()
             return clientFor(url, headers).newCall(req).execute().use { r ->
                 if (r.code == 429 || r.code == 503) Hush.quiet(host, Hush.asked({ r.header(it) }))
@@ -248,8 +285,9 @@ class OkHttp(private val walk: Walk, client: OkHttpClient? = null) : Http {
                 Reply(r.code, body, r.headers.toMultimap().mapValues { it.value.firstOrNull().orEmpty() })
             }
         } catch (e: Throwable) {
-            walk.blame(why(e, patience(url)))
-            return null
+            // Cut off because the walk was dropped: nobody's fault.
+            if (QUIET in headers && !walk.walking()) return null
+            return failed(why(e, patience(url)))
         } finally {
             g.release()
         }

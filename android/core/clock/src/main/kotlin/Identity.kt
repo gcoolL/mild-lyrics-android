@@ -162,6 +162,20 @@ fun songFromVideo(title: String?, artist: String?): Pair<String, String> {
     return (t.ifEmpty { was }) to a
 }
 
+private val COVER_BITS = Regex("[$WS]*[(\\[][^)\\]]*\\b(cover|remix|version|live|lyrics?|audio|video|visuali[sz]er|" +
+    "official|mv|m/v|ft\\.?|feat\\.?)\\b[^)\\]]*[)\\]]", IC)
+
+/** The song a video is of, for its lyrics: [clean]'s reading of its name, then what covers add (the desktop's `song_of_video`). */
+fun songOfVideo(raw: String, channel: String,
+                clean: (String, String) -> Pair<String, String> = { t, a -> songFromVideo(t, a) }): Pair<String, String> {
+    val (said, artist) = clean(raw, channel)
+    var t = COVER_BITS.replace(said, "")
+    t = Regex("[$WS]+(by|ft\\.?|feat\\.?)[$WS]+.*$", IC).replace(t, "")
+    t = Regex("[$WS]*\\|.*$").replace(t, "").trim(' ', '-', '–', '|')
+    t = Regex("[$WS]+(cover|remix|acoustic|live)$", IC).replace(t, "").trim()
+    return t.ifEmpty { raw } to artist
+}
+
 /**
  * An id for a player that has no Spotify track id to give.
  *

@@ -152,3 +152,20 @@ class MixedScriptTest {
         assertTrue(!got[1].startsWith("to"), "a letter crossed the boundary")
     }
 }
+
+/** A word with kanji in it, cut into pieces: the seams fall where its sounds do. */
+class WordSharesTest {
+    @Test
+    fun kanaReadAsThemselvesAndARepeatIsOneSoundTwice() {
+        for ((pieces, rom, want) in listOf(
+            Triple("寝|転|ぶ", "nekorobu", "ne|koro|bu"),
+            Triple("常|々", "tsunezune", "tsune|zune"),
+            Triple("高|々", "takadaka", "taka|daka"),
+            Triple("始|ま|っ", "hajimat", "haji|ma|t"),
+        )) {
+            val got = wordShares(pieces.split('|'), rom).joinToString("|")
+            assertTrue(got == want, "$pieces: $got, not $want")
+        }
+        assertTrue(lineReadings(listOf("常", "々")) == listOf("tsune", "zune"), "${lineReadings(listOf("常", "々"))}")
+    }
+}

@@ -36,9 +36,10 @@ fun rememberCover(reading: Reading?, screenWidthPx: Int,
     var wall by remember { mutableStateOf<Bitmap?>(null) }
     var palette by remember { mutableStateOf(FALLBACK_PALETTE) }
     val url = reading?.meta?.art ?: ""
-    val tid = reading?.tid ?: ""
+    // A paired device's song has no id until its link is found there; its cover shows before that.
+    val tid = reading?.let { it.tid ?: if (it.source == "connect") lyrics.clock.songKey(it.meta.title, it.meta.artist) else null }.orEmpty()
 
-    LaunchedEffect(tid, url) {
+    LaunchedEffect(tid, url, Sends.held) {
         if (tid.isEmpty()) {
             cover = null; wall = null; palette = FALLBACK_PALETTE
             return@LaunchedEffect
@@ -88,7 +89,10 @@ fun rememberCover(reading: Reading?, screenWidthPx: Int,
             kotlinx.coroutines.delay(if (secs < 3) 400 else 1500)
         }
     }
-    return Cover(cover, wall, palette)
+    // The animated cover's own colours where one is showing for this song.
+    val moving = Motion.palette?.takeIf { (k, _) ->
+        reading?.meta?.let { k == Motion.songKey(it.artist, it.album, it.title) } == true }?.second
+    return Cover(cover, wall, moving ?: palette)
 }
 
 /** What a cover gives the screen: the picture, the wall, and its colours. */

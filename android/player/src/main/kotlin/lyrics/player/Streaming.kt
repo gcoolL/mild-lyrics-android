@@ -36,6 +36,9 @@ interface Streamer {
      */
     fun resolve(track: Track): String?
 
+    /** The same in a form old speakers know (AAC in MP4), where there is one. */
+    fun plain(track: Track): String? = resolve(track)
+
     /**
      * Tracks related to this one, for a radio that has run out of library.
      *
@@ -48,6 +51,25 @@ interface Streamer {
 /** How long a resolved URL is worth keeping. They are signed and they expire. */
 private const val RESOLVE_TTL = 4 * 60 * 1000L
 
+/** How many links are made for a song before one its host refuses is handed on. */
+private const val LINKS = 3
+
+/**
+ * Whether the host honours [link]: two bytes of it, asked for. YouTube hands out links it then refuses for
+ * good, about one in five (2026-12-24: 4 of 18, with another one for the same song fine), and says so in
+ * 50 ms. Anything but a plain refusal counts as yes.
+ */
+internal fun opens(link: String): Boolean {
+    if (!link.substringAfter("://").substringBefore('/').endsWith("googlevideo.com")) return true
+    return runCatching {
+        val c = java.net.URL(link).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 4000; c.readTimeout = 4000
+        c.setRequestProperty("Range", "bytes=0-1")
+        try { (c.responseCode !in Trouble.REFUSALS).also { ok -> if (ok) c.inputStream.use { it.readBytes() } } }
+        finally { c.disconnect() }
+    }.getOrDefault(true)
+}
+
 /**
  * A streamer with its resolutions remembered for a few minutes.
  *
@@ -55,11 +77,11 @@ private const val RESOLVE_TTL = 4 * 60 * 1000L
  * track more than once -- when it is added, and again when it is prepared.
  */
 @UnstableApi
-class CachedStreamer(private val inner: Streamer) : Streamer by inner {
+class CachedStreamer(private val inner: Streamer, private val opens: (String) -> Boolean = ::opens) : Streamer by inner {
     private val held = java.util.concurrent.ConcurrentHashMap<Long, Pair<String, Long>>()
 
-    /** Drop a resolved URL the host has stopped honouring (a 403 on a signed link). */
-    fun forget(id: Long) { held.remove(id) }
+    /** Drop a resolved URL the host has stopped honouring (a 403 on a signed link); one made since stays. */
+    fun refused(link: String) { held.entries.removeIf { it.value.first == link } }
 
     /**
      * Kept until the link says it expires (YouTube's `expire=`, hours away),
@@ -81,7 +103,16 @@ class CachedStreamer(private val inner: Streamer) : Streamer by inner {
     private fun resolveNow(track: Track): String? {
         val now = System.currentTimeMillis()
         held[track.id]?.let { (url, until) -> if (now < until) return url }
-        val got = inner.resolve(track) ?: return null
+        var got = inner.resolve(track) ?: return null
+        var good = opens(got)
+        for (n in 2..LINKS) {
+            if (good) break
+            android.util.Log.i("MildStream", "a refused link for ${track.title}: link $n")
+            got = inner.resolve(track) ?: break
+            good = opens(got)
+        }
+        // Handed on for the player to try, but not kept.
+        if (!good) return got
         val expires = runCatching { android.net.Uri.parse(got).getQueryParameter("expire")?.toLong() }
             .getOrNull()?.let { it * 1000 - 10 * 60_000L }
         held[track.id] = got to (expires?.takeIf { it > now } ?: (now + RESOLVE_TTL))

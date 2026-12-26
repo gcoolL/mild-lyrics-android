@@ -22,6 +22,16 @@ Licensed under the GNU Affero General Public License, version 3 only.
 renderer's per-letter emphasis and float and the solved spring it moves on,
 ported through the desktop's `renderers.py`.
 
+### spicetify-visualizer (NCS Visualizer)
+
+<https://github.com/Konsl/spicetify-visualizer>
+Copyright (c) Konsl and the spicetify-visualizer contributors.
+Licensed under the MIT License (text below).
+
+`feature/viewer/.../Ncs.kt`: the `ncs` visualiser, the dot sheet displaced by
+fractal noise and held in a feathered sphere sized by loudness, ported through
+the desktop's `ncs_viz.py`.
+
 ### Spicy Lyrics
 
 <https://github.com/Spikerko/spicy-lyrics>
@@ -102,6 +112,21 @@ Licensed under the MIT License (text below).
 phrase table, exported for the Chinese romanisation.
 
 
+### MIT KEMAR HRTF measurements
+
+<https://sound.media.mit.edu/resources/KEMAR.html>
+Copyright 1994 MIT Media Laboratory. Bill Gardner and Keith Martin, "HRTF
+Measurements of a KEMAR Dummy-Head Microphone", MIT Media Lab Perceptual
+Computing Technical Report #280, 1994. Provided free with no restrictions on
+use, provided the authors are cited.
+
+`player/src/main/res/raw/kemar_crossfeed_48k.wav` (the desktop's
+`hrtf/kemar-crossfeed-48k.wav`) is derived from two of its "normal pinna"
+head-related impulse responses (azimuth 30 degrees at 0 elevation, near and far
+ear): the far ear's response relative to the near one's, at half strength,
+equalized and resampled to 48 kHz, for the "Spatial" headphone sound.
+
+
 ## Libraries in the APK
 
 Fetched by Gradle at build time, not copied into this repository.
@@ -117,6 +142,8 @@ Fetched by Gradle at build time, not copied into this repository.
   (<https://github.com/Kotlin>), Apache License 2.0.
 - **OkHttp** (<https://square.github.io/okhttp/>), Apache License 2.0.
 - **ZXing** (<https://github.com/zxing/zxing>), Apache License 2.0.
+- **SnakeYAML Engine** (<https://bitbucket.org/snakeyaml/snakeyaml-engine>),
+  Apache License 2.0.
 - **Haze** (<https://github.com/chrisbanes/haze>), Apache License 2.0.
 - **Google Play services code scanner and Cast framework**, under the Android
   Software Development Kit License; not open source. They are only called
@@ -204,7 +231,7 @@ The Apache License 2.0: <https://www.apache.org/licenses/LICENSE-2.0>.
 
 ## MIT License
 
-Applies to spr, QQMusicDES, Kawarp and pypinyin, each under its own copyright line above.
+Applies to spr, QQMusicDES, Kawarp, spicetify-visualizer and pypinyin, each under its own copyright line above.
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal

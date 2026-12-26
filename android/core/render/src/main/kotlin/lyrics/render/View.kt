@@ -121,15 +121,21 @@ interface View {
     /** How many turns a word makes while it is being sung, or 0 for none. */
     val spin: Float get() = 0f
 
-    /**
-     * How long a piece must be held to be EMPHASISED, or 0 for the word.
-     *
-     * The reason the word is the unit at 0 is that a syllable cannot clear a
-     * bar of a second -- the median one is a quarter of it -- so the gate is
-     * no use at the smaller unit until it is told a smaller number, and that
-     * number is this setting.
-     */
-    val syllHold: Float get() = 0f
+    /** The rest of the desktop's Troll page: see [Troll], [Periodic] and [emphOf]. All 0 and "off" for none. */
+    val zeroG: Float get() = 0f
+    val clouds: Float get() = 0f
+    val offByOne: Float get() = 0f
+    val searching: Float get() = 0f
+    val peppers: Float get() = 0f
+    val jelly: Float get() = 0f
+    val periodic: String get() = "off"
+
+    /** Reduce motion: lines move together and keep one size. What a word does is already 0 in the numbers here. */
+    val calm: Boolean get() = false
+
+    /** The credits held at the edge of the screen while their own place is past it, and which edge. */
+    val creditsPin: Boolean get() = false
+    val creditsTop: Boolean get() = false
 
     /**
      * How brightly every word the voice has ALREADY passed goes on glowing.
@@ -148,6 +154,16 @@ interface View {
 
     /** Whether the glow is white rather than the sung colour. */
     val glowWhite: Boolean get() = false
+
+    /**
+     * Scroll lead, in seconds: how far ahead of the song the column aims. Read
+     * by Braccato for its own scroll (the desktop's knob("scroll_lead"),
+     * 2026-12-13); the other columns get it through [focusLine].
+     */
+    val scrollLead: Float get() = 0.5f
+
+    /** Overlapping lines scroll at the next one's start rather than their own end. */
+    val scrollAtStart: Boolean get() = false
 
     /** Whether the document has a clock at all. */
     val synced: Boolean get() = true

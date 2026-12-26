@@ -47,14 +47,15 @@ internal fun quoteattr(data: String): String {
 
 /** Seconds -> MM:SS.mmm, or H:MM:SS.mmm past the hour. */
 fun ttmlTs(sec: Double): String {
+    // Floored as the desktop's are: a line moved before 0:00 is "-1:59:59.949", which both read back.
     val ms = pyRoundDoc(sec * 1000.0)
-    val h = ms / 3_600_000
-    var rem = ms % 3_600_000
+    val h = Math.floorDiv(ms, 3_600_000L)
+    var rem = Math.floorMod(ms, 3_600_000L)
     val m = rem / 60_000
     rem %= 60_000
     val s = rem / 1000
     val msec = rem % 1000
-    return if (h > 0) "%d:%02d:%02d.%03d".format(h, m, s, msec)
+    return if (h != 0L) "%d:%02d:%02d.%03d".format(h, m, s, msec)
            else "%02d:%02d.%03d".format(m, s, msec)
 }
 
@@ -62,7 +63,7 @@ fun ttmlTs(sec: Double): String {
 fun ts(sec: Double, brackets: String = "[]"): String {
     val ms = pyRoundDoc(sec * 1000.0)
     return "%c%02d:%02d.%02d%c".format(
-        brackets[0], ms / 60000, ms / 1000 % 60, ms % 1000 / 10, brackets[1])
+        brackets[0], Math.floorDiv(ms, 60000L), Math.floorMod(Math.floorDiv(ms, 1000L), 60L), Math.floorMod(ms, 1000L) / 10, brackets[1])
 }
 
 /** Python's `round`: a half goes to the even neighbour. */
@@ -132,6 +133,32 @@ private fun spans(group: JsonObject?): String {
     return out.toString()
 }
 
+private fun JsonObject.reading(): String = trim((this["TransliteratedText"] as? JsonPrimitive)?.contentOrNull ?: "").trim()
+
+/** The [spans] run carrying each syllable's reading, one span per syllable, empty where there is none. */
+private fun romanSpans(group: JsonObject?): String {
+    val syls = sylsOf(group)
+    val out = StringBuilder()
+    for ((i, s) in syls.withIndex()) {
+        val raw = (s["Text"] as? JsonPrimitive)?.content ?: ""
+        val nxt = (syls.getOrNull(i + 1)?.get("Text") as? JsonPrimitive)?.content ?: ""
+        out.append("<span${tattrs(s)}>${escape(s.reading())}</span>")
+        if (i < syls.size - 1 && (!(s["IsPartOfWord"] as? JsonPrimitive).truthy() || wordEnds(raw, nxt))) out.append(" ")
+    }
+    return out.toString()
+}
+
+private fun hasRoman(group: JsonObject?): Boolean = sylsOf(group).any { it.reading().isNotEmpty() }
+
+/** A group's reading as one line of text: its own, or its syllables' where every one that needs one has it. */
+private fun lineRoman(group: JsonObject?, item: JsonObject? = null): String {
+    for (src in listOf(group, item)) src?.reading()?.let { if (it.isNotEmpty()) return it }
+    val syls = sylsOf(group)
+    fun text(y: JsonObject) = (y["Text"] as? JsonPrimitive)?.content ?: ""
+    if (!hasRoman(group) || syls.any { SCRIPTED_LETTERS.containsMatchIn(text(it)) && it.reading().isEmpty() }) return ""
+    return joinReadings(syls.map(::text), syls.map { it.reading() }, syls.map { (it["IsPartOfWord"] as? JsonPrimitive).truthy() })
+}
+
 private fun JsonPrimitive?.truthy(): Boolean =
     this != null && this !is JsonNull && this.booleanOrNull != false &&
         this.content !in setOf("", "0", "null", "false")
@@ -170,6 +197,8 @@ fun renderTtml(body: JsonObject?, background: Boolean = true): String {
     val dual = items.any { (it["OppositeAligned"] as? JsonPrimitive).truthy() }
 
     val rows = mutableListOf<String>()
+    val covers = mutableListOf<Pair<Double?, Double?>>()
+    val translit = mutableListOf<String>()
     for ((idx, item) in items.withIndex()) {
         val n = idx + 1
         val agent = if ((item["OppositeAligned"] as? JsonPrimitive).truthy()) "v2" else "v1"
@@ -183,14 +212,17 @@ fun renderTtml(body: JsonObject?, background: Boolean = true): String {
         val until = nxt?.let {
             (it["Lead"] as? JsonObject)?.number("StartTime") ?: it.number("StartTime")
         }
-        val times = if (timing == "None") "" else {
-            val (b, e) = covering(item, lead, background && timing == "Word", until)
-            tattrs(b, e)
-        }
+        val cover = covering(item, lead, background && timing == "Word", until)
+        covers.add(cover)
+        val times = if (timing == "None") "" else tattrs(cover.first, cover.second)
         var inner = if (worthSpans(lead)) spans(lead) else escape(lineText(item))
+        fun xRoman(said: String) = if (said.isEmpty()) "" else "<span ttm:role=\"x-roman\">${escape(said)}</span>"
+        inner += xRoman(lineRoman(lead, item))
+        val per = StringBuilder(if (lead != null) romanSpans(lead) else "")
         for (g in bg) {
-            val inside = if (!(g["Syllables"] as? JsonArray).isNullOrEmpty()) spans(g)
-                else escape(trim((g["Text"] as? JsonPrimitive)?.content ?: ""))
+            per.append("<span ttm:role=\"x-bg\"${tattrs(g)}>${romanSpans(g)}</span>")
+            val inside = (if (!(g["Syllables"] as? JsonArray).isNullOrEmpty()) spans(g)
+                else escape(trim((g["Text"] as? JsonPrimitive)?.content ?: ""))) + xRoman(lineRoman(g))
             val piece = "<span ttm:role=\"x-bg\"${tattrs(g)}>$inside</span>"
             // A lead-in with no stamp of its own is sung BEFORE the line, so it
             // is written before it; anything else follows.
@@ -199,6 +231,7 @@ fun renderTtml(body: JsonObject?, background: Boolean = true): String {
                     else inner + piece
         }
         rows.add("<p$times$attrs>$inner</p>")
+        if (hasRoman(lead) || bg.any(::hasRoman)) translit.add("<text for=\"L$n\">$per</text>")
     }
 
     // A declared language is checked against the words rather than trusted:
@@ -206,7 +239,7 @@ fun renderTtml(body: JsonObject?, background: Boolean = true): String {
     // [checkLanguage].
     var lang = ((doc["LanguageISO2"] ?: doc["Language"]) as? JsonPrimitive)
         ?.content?.takeIf { it.isNotEmpty() }
-    if (lang != null) {
+    if (lang != null && !(doc["_lang_settled"] as? JsonPrimitive).truthy()) {       // typed in the editor's Song info
         val said = items.take(80).joinToString(" ") { lineText(it) }
         lang = checkLanguage(lang, said).first.ifEmpty { lang }
     }
@@ -227,10 +260,14 @@ fun renderTtml(body: JsonObject?, background: Boolean = true): String {
         .joinToString("") { "<songwriter>${escape(it)}</songwriter>" }
     var meta = "<iTunesMetadata xmlns=\"$ITUNES_NS\">"
     if (writers.isNotEmpty()) meta += "<songwriters>$writers</songwriters>"
+    if (translit.isNotEmpty()) meta += "<transliterations><transliteration xml:lang=" +
+        quoteattr(romanLang(lang) { items.take(40).joinToString(" ") { lineText(it) } }) +
+        ">${translit.joinToString("")}</transliteration></transliterations>"
     meta += "</iTunesMetadata>$labels"
 
-    val starts = items.mapNotNull { lineStart(it) }
-    val ends = items.mapNotNull { ((it["Lead"] as? JsonObject) ?: it).number("EndTime") }
+    // The div spans what its <p>s span, backing vocals included.
+    val starts = covers.mapNotNull { it.first }
+    val ends = covers.mapNotNull { it.second }
     val dur = doc.number("EndTime") ?: ends.maxOrNull()
     val bodyAttr = if (dur != null) " dur=\"${ttmlTs(dur)}\"" else ""
     val divAttr = if (starts.isNotEmpty() && ends.isNotEmpty())

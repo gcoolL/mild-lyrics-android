@@ -62,13 +62,35 @@ class Lyrics(context: Context) {
     fun aliasOf(tid: String): Pair<String, String>? =
         aliases.getString(tid, null)?.split('\u0001')?.takeIf { it.size == 2 }?.let { it[0] to it[1] }
 
-    /** Keep a correction for this track and forget the answer, so the next poll asks under it. */
-    fun searchAs(tid: String, title: String, artist: String) {
+    /** Spotify ids the reader typed for tracks (Search by hand): Spicy Lyrics is asked by them. */
+    private val hands = context.getSharedPreferences("mild-spotify-hand", Context.MODE_PRIVATE)
+
+    fun handOf(tid: String): String? = hands.getString(tid, null)?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Keep a correction for this track and forget the answer, so the next poll
+     * asks under it. [spotify] is a Spotify track id or link for Spicy Lyrics;
+     * blank takes a kept one away.
+     */
+    fun searchAs(tid: String, title: String, artist: String, spotify: String = "") {
         aliases.edit().putString(tid, "$title\u0001$artist").apply()
+        val id = lyrics.sources.spotifyTrackIdOf(spotify)
+        hands.edit().apply { if (id != null) putString(tid, id) else remove(tid) }.apply()
         forgetTrack(tid)
     }
 
     private val store = FileStore(File(context.cacheDir, "sources"))
+
+    init {
+        // Spicy Lyrics through its relay: the pass is kept with the other sources' tokens, the
+        // relay is told this app's own version, and a pass is fetched now (its proof of work
+        // takes some seconds on a phone) so the first song does not wait on it.
+        lyrics.sources.spicyRelayStore = store
+        lyrics.sources.spicyRelayLog = { android.util.Log.i("MildSpicy", it) }
+        lyrics.sources.spicyAppVersion = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifEmpty { "0" }
+    }
 
     /**
      * The answers themselves, kept between runs.
@@ -83,6 +105,37 @@ class Lyrics(context: Context) {
 
     /** Lyrics on this phone: the reader's edits and imports, asked before the network. */
     val local = Local(context)
+
+    /** The song's own file, where this app plays it (or is about to) from the phone. */
+    @Volatile var fileOf: (Reading) -> lyrics.player.Track? = { null }
+
+    /** Whether a file's own lyrics are used whatever the sources have -- the desktop's `file_first`. */
+    var fileFirst: () -> Boolean = { false }
+
+    /** Songs whose own file's lyrics the reader chose -- the desktop's pick named `file`. */
+    private val picks = context.getSharedPreferences("mild-lyric-picks", Context.MODE_PRIVATE)
+
+    fun fileChosen(tid: String): Boolean = picks.getString(tid, null) == "file"
+
+    /** Use the lyrics in this song's own file, or go back to the best there is. */
+    fun chooseFile(tid: String, on: Boolean) {
+        picks.edit().apply { if (on) putString(tid, "file") else remove(tid) }.apply()
+        forgetTrack(tid)
+    }
+
+    /** Songs whose file was found to carry lyrics, as they were looked up. */
+    private val filed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    fun fileHasWords(tid: String): Boolean = tid in filed
+
+    /** Songs to be asked about afresh, whatever is stored: a reload by hand. */
+    private val afresh = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Ask the sources about this song again, the ones left alone after a failure included. */
+    fun reload(tid: String) {
+        lyrics.sources.qqRested()
+        afresh.add(tid)
+        forgetTrack(tid)
+    }
 
     /** Whether the `local` source is switched on in the settings. */
     var localOn: () -> Boolean = { true }
@@ -177,9 +230,12 @@ class Lyrics(context: Context) {
         // The donors are what the walk already has -- no request is made.
         if (uncensorOn() && shapedBody != null) {
             // LRCLIB, then Genius, as the desktop since it dropped Musixmatch.
-            val donors = listOf(Source.LRCLIB, Source.GENIUS).mapNotNull { src ->
-                tried.firstOrNull { it.source == src }?.doc
-            }
+            // The explicit Spotify pressing's own words first, where Spicy found
+            // one (the desktop's `_EXPLICIT_DONOR`).
+            val donors = listOfNotNull(lyrics.sources.explicitDonor(tid)) +
+                listOf(Source.LRCLIB, Source.GENIUS).mapNotNull { src ->
+                    tried.firstOrNull { it.source == src }?.doc
+                }
             if (donors.isNotEmpty()) shapedBody = runCatching {
                 lyrics.sources.uncensor(shapedBody, donors, lastTitle, lastAlbum).first
             }.getOrNull() ?: shapedBody
@@ -220,14 +276,8 @@ class Lyrics(context: Context) {
     fun push(tid: String, ttml: String, from: String, fold: Boolean,
              meta: kotlinx.serialization.json.JsonObject = kotlinx.serialization.json.JsonObject(emptyMap())): Held? {
         val parsed = runCatching { lyrics.document.parseTtml(ttml) }.getOrNull() ?: return null
-        // The sender's own document fields (its source, writers, maker), which TTML has no room for.
-        val body = if (meta.isEmpty()) parsed else {
-            val extra = meta.filterKeys { it != "Content" && it != "Lines" }
-            val inner = parsed["Content"]
-            if (inner is kotlinx.serialization.json.JsonObject)
-                kotlinx.serialization.json.JsonObject(parsed + ("Content" to kotlinx.serialization.json.JsonObject(inner + extra)))
-            else kotlinx.serialization.json.JsonObject(parsed + extra)
-        }
+        // The sender's own document fields (its source, writers, maker, and `_spicy`), which TTML has no room for.
+        val body = lyrics.document.withDocMeta(parsed, meta)
         if (pushed.size > 8) pushed.clear()
         return held(tid, body, from, lyrics.sources.quality(body), emptyList(), emptyMap(), fold)
             .also { pushed[tid] = it }
@@ -317,7 +367,7 @@ class Lyrics(context: Context) {
     @Volatile private var lastTitle = ""
     @Volatile private var lastAlbum = ""
 
-    /** Whether NetEase's word timing may be lent to line-timed lines -- `ne_graft`. */
+    /** Whether NetEase's word timing may be lent to line-timed lines: its "NetEase · word-by-word" Syncs entry. */
     @Volatile var graftOn: () -> Boolean = { true }
 
     /**
@@ -382,6 +432,51 @@ class Lyrics(context: Context) {
     /** Whether a track is still the one wanted -- set by the screen, so a skip ends its walk. */
     var wanted: (String) -> Boolean = { true }
 
+    /** Songs being downloaded: their walks are wanted whatever plays. */
+    private val saving: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private fun isWanted(tid: String) = tid in saving || wanted(tid)
+
+    /** Whether lyrics may be asked for: always online, by Lyrics while offline in Offline on, never with no connection. */
+    @Volatile var asks: () -> Boolean = { !lyrics.player.Net.held }
+
+    /** Spicy Lyrics' relay made ready before the first song, where it may be asked at all. */
+    fun warm() {
+        if (lyrics.player.Net.held || order.none { it.id == "spicy" }) return
+        Thread({ lyrics.sources.spicyWarm(OkHttp(Walk())) }, "spicy-warm").apply { isDaemon = true; start() }
+    }
+
+    /** There is a connection to ask over again: what was only shown, or not found, for want of one is asked now. */
+    fun wake() { retryAt.clear(); tries.clear() }
+
+    /**
+     * A downloaded song's lyrics as LRC for its tags, or "" -- the desktop's `words_for_file`. A
+     * Spicy Lyrics sync is never saved: Apple Music's takes its place, as Save does. The whole sync
+     * stays with the app's own kept lyrics; the tags carry its lines, for any player. Blocking.
+     */
+    fun forFile(title: String, artist: String, album: String, length: Double, token: String, fold: Boolean): String {
+        val (name, who) = lyrics.clock.songFromVideo(title, artist)
+        val tid = lyrics.clock.songKey(name, who)
+        saving.add(tid)
+        try {
+            val r = Reading(tid = tid, status = "Paused", pos = 0.0, at = 0.0,
+                            meta = lyrics.clock.Meta(title = name, artist = who, album = album, length = length))
+            var h: Held? = answers[tid]
+            for (i in 0 until 80) {
+                if (h != null || !asks()) break
+                h = kotlinx.coroutines.runBlocking { runCatching { fetchFor(r, token, fold) }.getOrNull() } ?: answers[tid]
+                // Another walk for it is running, or its length was waited on.
+                if (h == null) { if (failed(tid) && !busy(tid)) break; Thread.sleep(500) }
+            }
+            val got = (h?.unmoved ?: h)?.body ?: return ""
+            // Apple Music only while it is on in Sources: nobody pressed Save here. Then the best of the others' answers.
+            val doc = if (!lyrics.sources.spicyMade(got)) got
+                else (if (Source.APPLE in order) appleInstead(h, name, who, album, length) else null)
+                    ?: h?.tried.orEmpty().mapNotNull { it.doc }.filter { !lyrics.sources.spicyMade(it) }.maxByOrNull { rankOf(lyrics.sources.quality(it)) }
+            if (doc == null || lyrics.sources.quality(doc) == "none") return ""
+            return lyrics.sources.Formats.write(doc, "lrc").first.trim()
+        } finally { saving.remove(tid) }
+    }
+
     /** Whether a fetch for [tid] would do anything now: not settled, not running, not waiting to retry. */
     fun due(tid: String?): Boolean {
         if (tid == null || answers.containsKey(tid) || tid in asking) return false
@@ -410,22 +505,73 @@ class Lyrics(context: Context) {
             return made
         }
 
+        // Then the lyrics that come with the song's own file: shown while the sources are asked, and
+        // kept only where those have worse timing or nothing. At a tie the sources' are used: nothing
+        // in the file says which is better, and a downloaded file carries a stand-in for Spicy's.
+        val own = if (localOn()) fileOf(reading)?.let { FileWords.read(appContext, it) } else null
+        if (own != null) {
+            val (body, label) = own
+            val grade = lyrics.sources.quality(body)
+            val made = held(tid, body, label, grade, emptyList(), emptyMap(), fold).copy(came = "file")
+            filed.add(tid)
+            if (!fileFirst() && !fileChosen(tid)) {
+                val rank = rankOf(grade)
+                // Something as good is stored: the file's would flash by and be swapped.
+                if (rankOf(kept.any(tid)?.quality) < rank) early[tid] = made
+                val got = runCatching { asked(tid, reading, token, fold, now) { q -> rankOf(q) >= rank } }.getOrNull()
+                if (got != null && rankOf(got.quality) >= rank) return got
+                if (!isWanted(tid)) return null
+                // Nobody could be asked: the file's show, and the sources are asked once there is a connection.
+                if (!asks()) { failures[tid] = made; return made }
+                failures.remove(tid)
+                retryAt.remove(tid)
+            }
+            answers[tid] = made
+            return made
+        }
+        filed.remove(tid)
+        return asked(tid, reading, token, fold, now)
+    }
+
+    private fun rankOf(quality: String?): Int = FileWords.RANK[quality] ?: 0
+
+    /** The sources' answer: the one kept from before, or a walk. [better]: whether an early answer is worth showing. */
+    private fun asked(tid: String, reading: Reading, token: String, fold: Boolean, now: Long,
+                      better: (String) -> Boolean = { true }): Held? {
         // What was asked, so a stored answer to a DIFFERENT question is not
         // read back as an answer to this one.
         val asked = order.map { it.id } + (if (token.isEmpty()) emptyList() else listOf("token")) +
             people.key().let { if (it.isEmpty()) emptyList() else listOf("people$it") } +
             listOf("spicysearch") + (if (spotify?.canSearch == true) listOf("spotify") else emptyList()) +
+            listOfNotNull(handOf(tid)?.let { "hand:$it" }) +
             // Which blends and bases are on: a stored answer made under other
             // switches is not an answer to this question.
-            listOf("blends:" + (BLEND_KEYS.values + BASE_KEYS.values).joinToString("") { if (blendOn(it)) "1" else "0" })
-        kept.read(tid, asked, BAR)?.let { rec ->
-            val made = held(tid, rec.doc, lyrics.sources.readableFrom(rec.from, rec.doc), rec.quality, emptyList(), emptyMap(), fold).copy(came = "kept")
-            answers[tid] = made
-            return made
+            listOf("blends:" + (BLEND_KEYS.values + BASE_KEYS.values).joinToString("") { if (blendOn(it)) "1" else "0" }) +
+            // The Syncs rules, as the desktop's stored answers remember them (`syncs_key`).
+            lyrics.sources.syncsKey().let { if (it.isEmpty()) emptyList() else listOf("syncs:$it") }
+        val rec = if (tid in afresh) null else kept.read(tid, asked, BAR)
+        val was = rec?.let { held(tid, it.doc, lyrics.sources.readableFrom(it.from, it.doc), it.quality, emptyList(), emptyMap(), fold).copy(came = "kept") }
+        if (rec != null && was != null && rec.settled) {
+            answers[tid] = was
+            return was
         }
 
-        val walk = Walk({ wanted(tid) })
+        // Nothing can be asked: whatever is stored is shown, and asked about once there is a connection.
+        if (!asks()) {
+            val rec = kept.any(tid)
+            val made = held(tid, rec?.doc, rec?.let { lyrics.sources.readableFrom(it.from, it.doc) }.orEmpty(), rec?.quality ?: "none",
+                            emptyList(), emptyMap(), fold).copy(came = "kept")
+            failures[tid] = made
+            retryAt[tid] = now + 60_000L
+            return made
+        }
+        // Stored while a source that could beat it was failing: it shows, and nothing worse takes its place.
+        val least = rankOf(was?.quality)
+        if (was != null && better(was.quality)) early[tid] = was
+
+        val walk = Walk({ isWanted(tid) })
         walk.deadline = now + WALK_LIMIT_MS
+        walk.background = tid in ahead || tid in saving
         val got: Found = try {
             fetch(
                 order = order,
@@ -439,8 +585,9 @@ class Lyrics(context: Context) {
                 http = OkHttp(walk), walk = walk, store = store, token = token,
                 people = people, parallelWalk = true,
                 spotifyId = if (spotify?.canSearch == true) { m -> spotifyIdFor(tid, m) } else null,
+                spotifyHand = handOf(tid),
                 onBetter = { doc, src ->
-                    if (wanted(tid)) early[tid] = held(tid, doc, if (src == Source.SPICY) spicyLabel(doc) else src.label,
+                    if (isWanted(tid) && lyrics.sources.quality(doc).let { better(it) && rankOf(it) >= least }) early[tid] = held(tid, doc, if (src == Source.SPICY) spicyLabel(doc) else src.label,
                                                        lyrics.sources.quality(doc), emptyList(), emptyMap(), fold)
                 },
             ).let {
@@ -459,9 +606,9 @@ class Lyrics(context: Context) {
         // played once on a bad connection stayed wordless for six hours.
         // A skip also lands here (the walk stopped), and is simply dropped.
         if (got.doc == null && (got.faults.isNotEmpty() || !walk.walking())) {
-            if (wanted(tid)) {
+            if (isWanted(tid)) {
                 backOff(tid, now)
-                val made = held(tid, null, "", "none", got.tried, got.faults, fold)
+                val made = was?.copy(tried = got.tried, faults = got.faults) ?: held(tid, null, "", "none", got.tried, got.faults, fold)
                 failures[tid] = made
                 return made
             }
@@ -470,6 +617,11 @@ class Lyrics(context: Context) {
         retryAt.remove(tid)
         tries.remove(tid)
         failures.remove(tid)
+        afresh.remove(tid)
+        // The sources that failed: one of them may yet beat this answer.
+        val missed = got.faults.keys.filter { id -> id !in walk.cut && got.tried.none { it.source.id == id && it.doc != null } }
+        if (was != null && missed.isNotEmpty() && rankOf(got.doc?.let { lyrics.sources.quality(it) }) < least)
+            return was.copy(tried = got.tried, faults = got.faults).also { answers[tid] = it }
         // Only where there IS a document: `doc === doc` is true of every
         // source that answered nothing when the walk found nothing, so this
         // used to file "nobody has this one" under whoever was asked last.
@@ -494,8 +646,11 @@ class Lyrics(context: Context) {
         // Written before it is shaped: shaping is what the SETTINGS make of a
         // document, and a record that baked them in would have to be thrown
         // away every time one moved.
-        kept.write(tid, Kept(got.doc, got.source?.id ?: "", label, grade),
-                   asked, BAR)
+        // Not where Spicy's answer left a pressing unasked: it may not be
+        // final, so it is shown but asked again next time (the desktop's `flawed`).
+        if (!(got.source == Source.SPICY && lyrics.sources.spicyUnsettled(tid)))
+            kept.write(tid, Kept(got.doc, got.source?.id ?: "", label, grade),
+                       asked, BAR, missed = missed)
         val made = held(tid, got.doc, label, grade, got.tried, got.faults, fold).copy(came = "walk")
         answers[tid] = made
         return made
@@ -527,10 +682,11 @@ class Lyrics(context: Context) {
                             val c = ps.getJSONObject(k)
                             lyrics.sources.Credit(c.optString("name"), c.optString("role"), c.optString("mbid"))
                         }
-                    }, o.optString("from"))
+                    }, o.optString("from")).named()
                 }
             }
         }
+        if (lyrics.player.Net.held) return null          // nobody was asked: not "nothing known"
         val http = OkHttp(Walk())
         val t = Track(title = title, artist = artist, length = length)
         val got = try { lyrics.sources.bestCredits(t, http, store) } catch (e: Throwable) { return null }
@@ -544,6 +700,30 @@ class Lyrics(context: Context) {
         }
         creditKept.edit().putString(key, o.toString()).apply()
         return got
+    }
+
+    /**
+     * Apple Music's sync for a song whose Spicy Lyrics one may not leave as a
+     * file -- the desktop's `apple_instead` -- or null where Apple has none.
+     * The walk's own answer where it asked Apple; otherwise Apple is asked. Blocking.
+     */
+    fun appleInstead(held: Held?, title: String, artist: String, album: String, length: Double): kotlinx.serialization.json.JsonObject? {
+        val doc = held?.tried?.firstOrNull { it.source == Source.APPLE }?.doc ?: run {
+            val walk = Walk()
+            runCatching {
+                lyrics.sources.fromApple(Track(title = title, artist = artist, album = album, length = length),
+                    OkHttp(walk), store, walk = walk)
+            }.getOrNull()
+        }
+        return doc?.takeIf { lyrics.sources.quality(it) != "none" && !lyrics.sources.spicyMade(it) }
+    }
+
+    /** The song's names where it comes from, for Last.fm; asked of Apple Music only while it is on in Sources. Blocking. */
+    fun namesAtHome(t: Track): lyrics.sources.LastFmBook.Home {
+        if (Source.APPLE !in order) return lyrics.sources.LastFmBook.Home(null)
+        val walk = Walk().apply { deadline = System.currentTimeMillis() + 20_000 }
+        val got = runCatching { walk.asks("names at home") { lyrics.sources.nativeNames(t, OkHttp(walk), store) } }
+        return lyrics.sources.LastFmBook.Home(got.getOrNull(), unasked = got.isFailure || walk.faultsNow().isNotEmpty())
     }
 
     /** The catalogues' card for a song, and Apple's writer credit -- for song info. Blocking. */

@@ -25,8 +25,6 @@ private const val NE_SPREAD = 20.0
 private const val WS = " \\t\\n\\u000b\\u000c\\r\\u00a0\\u2000-\\u200a\\u3000"
 
 private val LRC_TAG = Regex("\\[(\\d+):(\\d+(?:[.:]\\d+)?)]")
-private val YRC_LINE = Regex("^\\[(\\d+),(\\d+)]")
-private val YRC_TOK = Regex("\\((\\d+),(\\d+),\\d+\\)([^(]*)")
 
 /** How evenly spread syllables have to be before they are not real timings. */
 private const val FAKE_EVEN = 0.006
@@ -146,58 +144,7 @@ internal fun neRank(meta: Track, http: Http): List<Pair<String, List<Double>>> {
 }
 
 /** NetEase word-level lyrics into timed items. */
-internal fun neYrc(text: String): List<JsonObject> {
-    val items = mutableListOf<JsonObject>()
-    for (raw in text.lines()) {
-        val m = YRC_LINE.find(raw) ?: continue
-        val toks = YRC_TOK.findAll(raw.substring(m.range.last + 1)).toList()
-        if (toks.isEmpty()) continue
-        val body = toks.joinToString("") { it.groupValues[3] }.trim()
-        if (body.isEmpty() || neCredit(body)) continue
-
-        val syls = mutableListOf<Syl>()
-        for (t in toks) {
-            val word = t.groupValues[3]
-            val got = word.trimEnd()
-            if (got.isEmpty()) {
-                if (syls.isNotEmpty()) syls[syls.size - 1] = syls.last().copy(part = false)
-                continue
-            }
-            val s = t.groupValues[1].toDouble() / 1000.0
-            val dur = t.groupValues[2].toDouble() / 1000.0
-            syls.add(Syl(got, s, s + dur, word == got))
-        }
-        if (syls.isEmpty()) continue
-
-        var (lead, bg) = splitBacking(syls)
-        if (lead.isEmpty()) { lead = syls; bg = emptyList() }
-        val leadList = lead.toMutableList()
-        leadList[leadList.size - 1] = leadList.last().copy(part = false)
-
-        val start = m.groupValues[1].toDouble() / 1000.0
-        val dur = m.groupValues[2].toDouble() / 1000.0
-        val end = maxOf(start + dur, leadList.last().end,
-            bg.maxOfOrNull { it["EndTime"]!!.jsonPrimitive.double } ?: Double.NEGATIVE_INFINITY)
-
-        items.add(buildJsonObject {
-            put("Text", sylText(leadList))
-            put("StartTime", start)
-            put("EndTime", end)
-            put("Lead", buildJsonObject {
-                put("StartTime", start); put("EndTime", start + dur)
-                put("Syllables", JsonArray(leadList.map { it.toJson() }))
-            })
-            if (bg.isNotEmpty()) put("Background", JsonArray(bg))
-        })
-    }
-    return items
-}
-
-private fun sylText(syls: List<Syl>): String {
-    val out = StringBuilder()
-    for (s in syls) if (s.part) out.append(s.text) else out.append(s.text.trim()).append(' ')
-    return out.toString().trim()
-}
+internal fun neYrc(text: String): List<JsonObject> = stampedItems(stampedRows(text, YRC), ::neCredit).first
 
 internal fun neLrcRows(text: String): List<Pair<Double, String>> {
     val rows = mutableListOf<Pair<Double, String>>()

@@ -81,6 +81,11 @@ fun fetch(
      */
     spotifyId: ((Track) -> String?)? = null,
     /**
+     * A Spotify id the reader typed for this song (Search by hand): Spicy
+     * Lyrics and amll-ttml-db are asked by it, before any search.
+     */
+    spotifyHand: String? = null,
+    /**
      * Told each time the parallel walk's best answer so far improves, the
      * moment it lands -- the desktop's `report`, which draws the first good
      * answer while slower sources are still out. Called on the caller's thread.
@@ -90,23 +95,27 @@ fun fetch(
     val tried = mutableListOf<Answer>()
     var best: JsonObject? = null
     var from: Source? = null
+    var bestAt = Double.MAX_VALUE
+    val hand = spotifyHand?.trim()?.takeIf { spicyAsks(it) }
 
     fun ask(source: Source): JsonObject? = walk.asks(source.id) {
         runCatching {
             when (source) {
-                // Asked by Spotify id; a song from anywhere else is named by
-                // Spicy's own search first, then by Spotify where logged in.
+                // Asked by Spotify id: one typed by hand first; a song from
+                // anywhere else is named by Spicy's own search (the desktop's
+                // `_spotify_id`, Apple's names first), then by Spotify where
+                // logged in.
                 Source.SPICY -> {
-                    val id = if (spicyAsks(tid)) tid else {
-                        val searched = runCatching { spicyTrackId(meta.title, meta.artist, meta.album, meta.length, http) }
+                    val id = hand ?: if (spicyAsks(tid)) tid else {
+                        val searched = runCatching { spicyIdFor(tid, meta, http, store) { m -> appleCard(m, http, store) } }
                             .onFailure { walk.notes["spicy"] = "search: ${it.message}" }.getOrNull()
                         searched ?: spotifyId?.invoke(meta)
                     }
                     if (id == null) { walk.notes.putIfAbsent("spicy", "no match in Spicy's search"); null }
-                    else fromSpicyBest(id, http, walk).also { if (it == null) walk.notes["spicy"] = "none for $id" }
+                    else fromSpicyBest(id, http, walk, meta, store, key = tid).also { if (it == null) walk.notes["spicy"] = "none for $id" }
                 }
                 Source.APPLE -> fromApple(meta, http, store, isrc, walk)
-                Source.AMLL -> fromAmll(tid, meta, http, store)
+                Source.AMLL -> fromAmll(hand ?: tid, meta, http, store)
                 Source.UNISON -> fromUnison(meta, http, people)
                 Source.NETEASE -> fromNetease(meta, http)
                 Source.KUGOU -> fromKugou(meta, http)
@@ -143,19 +152,28 @@ fun fetch(
         // and not counted when deciding whether anybody better has answered.
         val refused = doc != null && people.refuses(doc)
         val kept = if (refused) null else doc
+        // Switched off in Syncs: kept (a blend may still borrow its clock), never chosen.
+        val off = kept != null && syncRefused(source.id, kept)
         tried.add(Answer(source, kept, if (kept == null) "none" else quality(kept),
                          if (refused) "refused: made by someone on your skip list"
+                         else if (off) "switched off in Syncs"
                          else if (doc0 != null && doc == null) "another song's words"
                          else faults[source.id] ?: walk.notes[source.id] ?: "",
                          walk.took[source.id] ?: -1.0))
-        // A preferred maker wins a TIE in quality, never more.
-        val better = kept != null && (rankOf(kept) > rankOf(best) ||
-            (rankOf(kept) == rankOf(best) && people.prefers(kept) && !people.prefers(best)))
-        if (better) {
-            best = kept
-            from = source
+        // A preferred maker wins a TIE in quality, never more; then the Syncs
+        // order where one is set, else the reader's order of the sources.
+        if (kept != null && !off) {
+            val at = syncPlace(source.id, rankOf(kept), order.indexOf(source).toDouble())
+            val better = rankOf(kept) > rankOf(best) || (rankOf(kept) == rankOf(best) && (
+                (people.prefers(kept) && !people.prefers(best)) ||
+                    (people.prefers(kept) == people.prefers(best) && at < bestAt)))
+            if (better) {
+                best = kept
+                from = source
+                bestAt = at
+            }
         }
-        if (!parallelWalk && rankOf(best) >= RANK["syllable"]!!) break
+        if (!parallelWalk && syncsOrder.isEmpty() && rankOf(best) >= RANK["syllable"]!!) break
     }
     return Found(best, from, tried, walk.faultsNow())
 }
@@ -233,8 +251,9 @@ fun withBlends(found: Found, order: List<Source> = DEFAULT_ORDER,
     val had = found.tried.associate { it.source to it.doc }
     var best = found.doc
     var from = found.source
-    // A source's place is its index; a blend's is half a step above its home.
-    var bestAt = from?.let { order.indexOf(it).toDouble() } ?: order.size.toDouble()
+    // A source's place is its index; a blend's is half a step above its home --
+    // or both in the Syncs order, where one is set (`sync_place`).
+    var bestAt = from?.let { syncPlace(it.id, rankOf(best), order.indexOf(it).toDouble()) } ?: order.size.toDouble()
     val tried = found.tried.toMutableList()
     val ref = reference(had)
     val spicyRef = ref != null && ref === had[Source.SPICY]
@@ -244,7 +263,7 @@ fun withBlends(found: Found, order: List<Source> = DEFAULT_ORDER,
         val donors = BLENDS[name]!!
         if (donors.any { it !in order }) continue
         val home = blendHome(order, name)
-        val at = home - 0.5
+        val at = syncPlace(name, RANK["syllable"]!!, home - 0.5)
         // Word-timed already, from a place at or above this blend's.
         if (rankOf(best) >= RANK["syllable"]!! && bestAt <= at) continue
         val timing = had[donors[0]] ?: continue
@@ -262,10 +281,11 @@ fun withBlends(found: Found, order: List<Source> = DEFAULT_ORDER,
         if (cjkMade(name, doc) && otherSong(doc, ref, native = spicyRef)) continue
         tried.add(Answer(donors[0], doc, quality(doc), "blend:$name"))
         // Quality first, then the slot the ranking gives it.
-        if (rankOf(doc) > rankOf(best) || (rankOf(doc) == rankOf(best) && at < bestAt)) {
+        val place = syncPlace(name, rankOf(doc), home - 0.5)
+        if (rankOf(doc) > rankOf(best) || (rankOf(doc) == rankOf(best) && place < bestAt)) {
             best = doc
             from = donors[0]
-            bestAt = at
+            bestAt = place
         }
     }
     return Found(best, from, tried, found.faults)
@@ -329,25 +349,31 @@ private fun gather(order: List<Source>, walk: Walk, people: Roster,
             // The best so far, by the same rule the pick uses.
             var best: JsonObject? = null
             var at = -1
+            var place = Double.MAX_VALUE
             for (k in 0 until n) {
-                val d = got[k]?.takeUnless { people.refuses(it) } ?: continue
-                if (rankOf(d) > rankOf(best) ||
-                    (rankOf(d) == rankOf(best) && people.prefers(d) && !people.prefers(best))) { best = d; at = k }
+                val d = got[k]?.takeUnless { people.refuses(it) || syncRefused(order[k].id, it) } ?: continue
+                val p = syncPlace(order[k].id, rankOf(d), k.toDouble())
+                if (rankOf(d) > rankOf(best) || (rankOf(d) == rankOf(best) && (
+                        (people.prefers(d) && !people.prefers(best)) ||
+                            (people.prefers(d) == people.prefers(best) && p < place)))) { best = d; at = k; place = p }
             }
             if (best == null) continue
             if (best !== shown) { shown = best; runCatching { onBetter?.invoke(best, order[at]) } }
             // Nobody still out can do better: not in quality (it is word-timed),
             // not on order (everyone above has answered), not on a preferred
             // maker breaking a tie (none is preferred, or this one is).
-            if (rankOf(best) >= RANK["syllable"]!! && (0 until at).all { done[it] } &&
-                blendWaits(order, at).all { done[it] } &&
+            // Under a Syncs order "above" is that order's, and any blend may sit above.
+            val above = if (syncsOrder.isEmpty()) (0 until at).toList()
+                        else (0 until n).filter { syncPlace(order[it].id, RANK["syllable"]!!, it.toDouble()) < place }
+            if (rankOf(best) >= RANK["syllable"]!! && above.all { done[it] } &&
+                blendWaits(order, if (syncsOrder.isEmpty()) at else n).all { done[it] } &&
                 (people.key().isEmpty() || people.prefers(best))) { settled = true; break }
         }
     } finally {
         pool.shutdownNow()
     }
     for (i in 0 until n) if (!done[i]) {
-        if (settled) walk.notes.putIfAbsent(order[i].id, "not waited for: a better answer was already in")
+        if (settled) { walk.cut.add(order[i].id); walk.notes.putIfAbsent(order[i].id, "not waited for: a better answer was already in") }
         else if (walk.walking()) walk.blame("took too long", order[i].id)
     }
     return got.toList()

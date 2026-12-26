@@ -1,17 +1,25 @@
 package lyrics.app
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** The sleep timer's choices, as the desktop's: minutes, or the end of this song. */
 @Composable
 fun SleepDialog(queue: Queue, onClose: () -> Unit) {
-    MildDialog("Sleep timer", "Close", onConfirm = onClose, onDismiss = onClose,
+    MildDialog("Sleep timer", "Close", cancel = "", onConfirm = onClose, onDismiss = onClose,
                note = "The music fades out over its last six seconds; another app playing is paused.") {
         Column {
             val on = queue.sleepAt > 0 || queue.sleepEnd
@@ -37,7 +45,7 @@ fun sleepSaid(queue: Queue): String? = when {
 @Composable
 fun SpeedDialog(queue: Queue, onClose: () -> Unit) {
     var r by remember { mutableFloatStateOf(queue.rate) }
-    MildDialog("Speed", "Done", onConfirm = onClose, onDismiss = onClose, note = "The lyrics follow; the pitch stays.") {
+    MildDialog("Speed", "Done", cancel = "", onConfirm = onClose, onDismiss = onClose, note = "The lyrics follow; the pitch stays.") {
         Column {
             Text("%.2f×".format(r), color = Mild.t, fontSize = 22.sp, fontWeight = FontWeight.Black,
                  modifier = Modifier.padding(bottom = 6.dp))
@@ -46,7 +54,7 @@ fun SpeedDialog(queue: Queue, onClose: () -> Unit) {
                 queue.rate = r
             }, onDone = {})
             Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (q in listOf(0.75f, 1f, 1.25f, 1.5f)) SmallButton("%.2g×".format(q)) { r = q; queue.rate = q }
+                for (q in listOf(0.75f, 1f, 1.25f, 1.5f)) SmallButton("%.2f".format(q).trimEnd('0').trimEnd('.', ',') + "×") { r = q; queue.rate = q }
             }
         }
     }
@@ -111,16 +119,76 @@ fun CastPicker(onClose: () -> Unit) {
         onDispose { router.removeCallback(cb) }
     }
     val casting = cast?.sessionManager?.currentCastSession?.isConnected == true
-    MildDialog("Play on", "Close", onConfirm = onClose, onDismiss = onClose,
-               note = if (cast == null) "Casting needs Google Play services." else
-                   "Cast speakers and TVs on this Wi-Fi. Songs on the phone are served to them over the network.") {
+    val speakers = remember { mutableStateListOf<lyrics.player.Dlna>() }
+    var looking by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { lyrics.player.LanSpeakers.search { speakers.add(it) } } }
+        looking = false
+    }
+    val on = lyrics.player.LanSpeakers.now
+    MildDialog("Play on", "Close", onConfirm = onClose, onDismiss = onClose, buttons = false,
+               note = "Speakers and TVs on this Wi-Fi: DLNA, Sonos" + (if (cast != null) " and Google Cast" else "") +
+                   ". Songs are served to them from the phone.") {
         Column {
             if (casting) MenuItem(Icons.close, "Stop casting", cast?.sessionManager?.currentCastSession?.castDevice?.friendlyName, null) {
                 cast?.sessionManager?.endCurrentSession(true); onClose()
             }
-            if (routes.isEmpty() && cast != null) Text("Looking for speakers and TVs…", color = Mild.t(0.55f), fontSize = 14.sp,
+            if (on != null) MenuItem(Icons.close, "This phone", "Playing on ${on.name}", null) { lyrics.player.LanSpeakers.stop(); onClose() }
+            if (routes.isEmpty() && speakers.isEmpty()) Text(if (!looking) "None answered" else "Looking for speakers and TVs…", color = Mild.t(0.55f), fontSize = 14.sp,
                                                        modifier = Modifier.padding(vertical = 10.dp))
+            // One of these says where it is in whole seconds, too coarse for word timing.
+            for (d in speakers) if (d.host != on?.host) MenuItem(Icons.speaker, d.name, "DLNA · lyrics by the line", null) { lyrics.player.LanSpeakers.play(d); onClose() }
             for (r in routes) MenuItem(Icons.speaker, r.name, r.description, null) { router.selectRoute(r); onClose() }
         }
+    }
+}
+
+/** What [song], playing in the app's own player, really is as sound; null until known, and where nothing says. */
+@Composable
+fun rememberSound(queue: Queue, song: lyrics.player.Track?, on: Boolean): lyrics.tags.Sound? {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val got by produceState<lyrics.tags.Sound?>(null, song?.id, song?.uri, on) {
+        value = null
+        if (!on || song == null) return@produceState
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (song.uri.startsWith("content://") || song.uri.startsWith("file://")) FileWords.open(ctx, song.uri, song.length)?.sound
+            // A stream's link is found as it starts: asked again until it is.
+            else (0 until 40).firstNotNullOfOrNull {
+                queue.stationRef.linkOf(song.id) ?: run { kotlinx.coroutines.delay(500); null }
+            }?.let { lyrics.tags.soundOfLink(it) }
+        }
+    }
+    return got
+}
+
+/** The song that plays next. */
+class NextSong(val title: String, val artist: String, val album: String, val uri: String, val art: String)
+
+/**
+ * The next song as a status popup, while the lyrics are up: timed as the desktop's card (`upnext_pop`), and
+ * down early when the song is paused, sought back or changed.
+ */
+@Composable
+fun UpNextPill(set: lyrics.viewer.Settings, tid: String, length: Double, playing: Boolean, position: () -> Double, next: () -> NextSong?) {
+    val turn = remember { lyrics.viewer.UpNext() }
+    val id by rememberUpdatedState(tid)
+    val long by rememberUpdatedState(length)
+    val moving by rememberUpdatedState(playing)
+    val where by rememberUpdatedState(position)
+    val known by rememberUpdatedState(next)
+    LaunchedEffect(set.upnext) {
+        if (!set.upnext) { turn.hide(); return@LaunchedEffect }
+        var said: Pills.Said? = null
+        try {
+            while (true) {
+                var got: NextSong? = null
+                if (turn.step(System.nanoTime() / 1e9, id, long, where(), moving, set.upnextAt.toDouble(), set.upnextFor.toDouble()) {
+                        got = known(); got?.title?.isNotEmpty() == true })
+                    said = Pills.next("Up next: " + listOf(got!!.title, got!!.artist).filter { it.isNotBlank() }.joinToString(" \u00b7 "),
+                                      set.upnextFor.toDouble())
+                else if (turn.since == null) { said?.let(Pills::drop); said = null }
+                kotlinx.coroutines.delay(200)
+            }
+        } finally { said?.let(Pills::drop) }
     }
 }

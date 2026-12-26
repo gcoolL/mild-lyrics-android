@@ -154,7 +154,9 @@ class TimelineTest {
                 "(${agreed * 100 / counted}%) -- see the note on `same`")
         assertEquals(0, faults.size, "the timeline disagrees with the desktop")
         assertTrue(romanised > 0, "not one line carried a romanisation")
-        assertTrue(onlyHere > 0, "the Chinese document was not read here either")
+        // The desktop had no Chinese reader once, and has one now: only where it says it read none is the phone on its own.
+        if (rows.any { r -> r.jsonObject["readers"]!!.jsonObject.values.any { (it as? JsonPrimitive)?.booleanOrNull == false } })
+            assertTrue(onlyHere > 0, "the Chinese document was not read here either")
         // A drift alarm, not a quality bar. 71% is what the two engines agree
         // at on THIS measure today -- which counts the word-grouping flag as
         // well as the letters, and so reads lower than the 84% measured per
@@ -257,6 +259,10 @@ class TimelineTest {
                 }
                 val wantFocus = a["focus"]!!.jsonPrimitive.int
                 val gotFocus = focusIndex(lines, at)
+                a["next"]?.jsonPrimitive?.int?.let { next ->
+                    val got = focusIndex(lines, at, 0.3, atStart = true)
+                    if (got != next) faults.add("$file @$at focus at the next start: wanted $next, got $got")
+                }
                 if (gotFocus != wantFocus)
                     faults.add("$file @$at focus: wanted $wantFocus, got $gotFocus")
                 if (faults.size > 8) break

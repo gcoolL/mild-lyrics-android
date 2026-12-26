@@ -9,6 +9,8 @@ data class Track(
     val artist: String,
     val album: String = "",
     val length: Double = 0.0,
+    /** Whether the player says this cut is explicit; null where it does not say. */
+    val explicit: Boolean? = null,
 )
 
 const val LRCLIB_BASE = "https://lrclib.net"
@@ -16,10 +18,14 @@ const val LRCLIB_BASE = "https://lrclib.net"
 /** How far a hit's duration may be from ours and still be this recording. */
 private const val LRCLIB_NEAR = 4.0
 
+/** Whether LRCLIB's word syncs are wanted: Settings, Sources, Syncs has its word entry on (always so on the simple list). */
+private fun wordsWanted() = "lrclib@w" !in syncsOff
+
 /**
  * LRCLIB, by exact record where it has one and by search where it does not.
  *
- * Ported from `from_lrclib` in `aligner/lyric_sources.py`.
+ * Ported from `from_lrclib` in `aligner/lyric_sources.py`: its word sync (the
+ * record's Lyricsfile) when that is wanted, its LRC otherwise.
  *
  * `/api/get` matches the name, the byline and the duration itself, so what
  * comes back from it is this recording or nothing. `/api/search` matches on the
@@ -35,6 +41,7 @@ fun fromLrclib(meta: Track, http: Http): JsonObject? {
     if (title.isEmpty() || artist.isEmpty()) return null
 
     val dur = meta.length
+    val words = wordsWanted()
     var exact: ByteArray? = null
     if (dur > 0) {
         val q = qs("track_name" to title, "artist_name" to artist,
@@ -57,9 +64,10 @@ fun fromLrclib(meta: Track, http: Http): JsonObject? {
             !it.flagOf("instrumental") && sameCut(it.textOf("trackName"), title)
         }
         if (dur > 0) kept = kept.filter { Math.abs(it.numOf("duration") - dur) <= LRCLIB_NEAR }
-        // A synced hit before a plain one; among equals, the nearest duration.
+        // A synced hit before a plain one, a worded one first where words are wanted; among equals, the nearest duration.
         kept = kept.sortedWith(
             compareBy({ if (it.textOf("syncedLyrics").isEmpty()) 1 else 0 },
+                      { if (words && !(it.flagOf("hasWordSync") && it.textOf("lyricsfile").isNotEmpty())) 1 else 0 },
                       { Math.abs(it.numOf("duration") - dur) }))
         rec = kept.firstOrNull() ?: return null
     } else {
@@ -69,6 +77,7 @@ fun fromLrclib(meta: Track, http: Http): JsonObject? {
     }
 
     if (rec.flagOf("instrumental")) return null
+    if (words) parseLyricsfile(rec.textOf("lyricsfile"))?.takeIf { quality(it) == "syllable" }?.let { return it }
     return parseLrc(rec.textOf("syncedLyrics"), rec.textOf("plainLyrics"))
 }
 

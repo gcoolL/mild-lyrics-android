@@ -33,8 +33,6 @@ private val KRC_KEY = byteArrayOf(
     0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
     0x51, 0x36, 0x31, 0x2d, 0xce.toByte(), 0xd2.toByte(), 0x6e, 0x69)
 
-private val KRC_LINE = Regex("^\\[(\\d+),(\\d+)]")
-private val KRC_TOK = Regex("<(\\d+),(\\d+),\\d+>([^<]*)")
 
 private const val WS = " \\t\\n\\u000b\\u000c\\r\\u00a0\\u2000-\\u200a\\u3000"
 
@@ -84,74 +82,7 @@ internal fun krc(blob: String?): String? {
  * offset measured from the line rather than from the song. Kugou writes the
  * credits as lyric lines, so the same credit filter runs here.
  */
-internal fun krcItems(text: String?): Pair<List<JsonObject>, List<String>> {
-    val items = mutableListOf<JsonObject>()
-    val wrote = mutableListOf<String>()
-
-    for (raw in (text ?: "").lines()) {
-        val m = KRC_LINE.find(raw) ?: continue
-        val toks = KRC_TOK.findAll(raw.substring(m.range.last + 1)).toList()
-        if (toks.isEmpty()) continue
-
-        val body = toks.joinToString("") { it.groupValues[3] }.trim()
-        if (body.isEmpty() || neCredit(body)) {
-            neWrote(body)?.let { said ->
-                for (name in creditNames(said)) {
-                    val n = name.trim()
-                    if (n.isNotEmpty() && n !in wrote) wrote.add(n)
-                }
-            }
-            continue
-        }
-
-        val start = m.groupValues[1].toDouble() / 1000.0
-        val length = m.groupValues[2].toDouble() / 1000.0
-        val syls = mutableListOf<Syl>()
-        for (t in toks) {
-            val word = t.groupValues[3]
-            val got = word.trimEnd()
-            if (got.isEmpty()) {
-                if (syls.isNotEmpty()) syls[syls.size - 1] = syls.last().copy(part = false)
-                continue
-            }
-            val at = start + t.groupValues[1].toDouble() / 1000.0
-            syls.add(Syl(got, at, at + t.groupValues[2].toDouble() / 1000.0, word == got))
-        }
-        if (syls.isEmpty()) continue
-
-        var (lead, bg) = splitBacking(syls)
-        if (lead.isEmpty()) { lead = syls; bg = emptyList() }
-        val leadList = lead.toMutableList()
-        leadList[leadList.size - 1] = leadList.last().copy(part = false)
-
-        val end = maxOf(
-            start + length,
-            leadList.last().end,
-            bg.maxOfOrNull { it["EndTime"]!!.jsonPrimitive.double } ?: Double.NEGATIVE_INFINITY)
-
-        items.add(buildJsonObject {
-            put("Text", syllablesText(leadList))
-            put("StartTime", start)
-            put("EndTime", end)
-            put("Lead", buildJsonObject {
-                put("StartTime", start)
-                put("EndTime", start + length)
-                put("Syllables", JsonArray(leadList.map { it.toJson() }))
-            })
-            if (bg.isNotEmpty()) put("Background", JsonArray(bg))
-        })
-    }
-    return items to wrote
-}
-
-/** The words a run of syllables spells; the gap comes from IsPartOfWord. */
-private fun syllablesText(syls: List<Syl>): String {
-    val out = StringBuilder()
-    for (s in syls) {
-        if (s.part) out.append(s.text) else out.append(s.text.trim()).append(' ')
-    }
-    return out.toString().trim()
-}
+internal fun krcItems(text: String?): Pair<List<JsonObject>, List<String>> = stampedItems(stampedRows(text, KRC), ::neCredit)
 
 /**
  * The lyrics with Kugou's own title card taken off the front.

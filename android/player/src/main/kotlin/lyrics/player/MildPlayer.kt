@@ -37,6 +37,13 @@ import com.google.common.util.concurrent.ListenableFuture
 class MildPlayer : MediaLibraryService() {
 
     companion object {
+        /** What reads a song's bytes: a paired device's own file over the local network first (LanHttp), then the rest. */
+        fun reads(context: android.content.Context): androidx.media3.datasource.DataSource.Factory =
+            Chunked.Factory(LanHttp.Factory(net ?: androidx.media3.datasource.DefaultDataSource.Factory(context.applicationContext)))
+
+        /** What stands in for the internet in a test. */
+        internal var net: androidx.media3.datasource.DataSource.Factory? = null
+
         /** The main player's audio session, for the visualiser; 0 before the service starts. */
         @Volatile var audioSession = 0
             private set
@@ -84,17 +91,32 @@ class MildPlayer : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
+        val fx = Fx.get(this)
         val player = build()
         station.attach(player)
+        fun songNow() {
+            val t = player.currentMediaItem?.mediaId?.toLongOrNull()?.let(::byId)
+            val md = player.currentMediaItem?.mediaMetadata
+            fx.playing(t?.title ?: md?.title?.toString().orEmpty(), t?.artist ?: md?.artist?.toString().orEmpty(),
+                       t?.let { station.genreOf(it.id) }.orEmpty())
+        }
+        station.onGenres = ::songNow
         // The visualiser listens to this session's own sound (VizFeed).
         audioSession = player.audioSessionId
         player.addListener(object : androidx.media3.common.Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) { audioSession = audioSessionId }
             // The heart is the playing song's; the shuffle button shows the mode.
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) = relayout()
+            // A song in another key is that song's alone: the next one starts in its own.
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                songNow()
+                val p = player.playbackParameters
+                if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT && p.pitch != 1f)
+                    player.playbackParameters = androidx.media3.common.PlaybackParameters(p.speed)
+            }
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = relayout()
         })
-        fader = Fader(this, player) { build(forTail = true) }.also { it.start() }
+        fader = Fader(this, player, station::soundOf) { build(forTail = true) }.also { it.start() }
         // Gapless is the default and is left alone: a record that runs one
         // track into the next is the case a lyrics app most wants right.
         session = MediaLibrarySession.Builder(this, player, Tree())
@@ -114,7 +136,15 @@ class MildPlayer : MediaLibraryService() {
      * of its own (the session's player holds it).
      */
     private fun build(forTail: Boolean = false): ExoPlayer {
-        return ExoPlayer.Builder(this)
+        val sound = object : androidx.media3.exoplayer.DefaultRenderersFactory(this) {
+            override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean) =
+                androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf(FxProcessor { FxSound.hrir(this@MildPlayer) }))
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+        }
+        return ExoPlayer.Builder(this, sound)
             .setHandleAudioBecomingNoisy(true)
             .setAudioAttributes(
                 androidx.media3.common.AudioAttributes.Builder()
@@ -126,17 +156,13 @@ class MildPlayer : MediaLibraryService() {
             // real link only when it is read: the hosts sign their links and
             // one taken three songs early has expired by the time it plays.
             .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-                androidx.media3.datasource.ResolvingDataSource.Factory(
-                    // A paired device's own file over the local network first (LanHttp), then the rest.
-                    Chunked.Factory(LanHttp.Factory(androidx.media3.datasource.DefaultDataSource.Factory(this)))) { spec ->
-                    if (spec.uri.scheme != "stream") spec
-                    else {
-                        val id = spec.uri.schemeSpecificPart.toLongOrNull()
-                        val url = id?.let { station.resolveStream(it) }
-                            ?: throw java.io.IOException("could not find a stream for this track")
-                        spec.withUri(android.net.Uri.parse(url))
-                    }
-                }))
+                SongSource.Factory(station.heard.over(Refusals.Factory(reads(this), station::refused).also { station.upstream = it })) { id ->
+                    station.source(id) ?: throw if (station.offline) NoSource("you're offline, and it is not on this phone", offline = true)
+                                                else NoSource("could not find a stream for this track", offline = false)
+                }).setLoadErrorHandlingPolicy(Patience()))
+            // While a song loads with the screen off nothing else keeps the phone awake: it slept, and
+            // the music stopped there until the screen came on.
+            .setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK)
             // Playing again after a seek once half a second is in, not the
             // default 2.5 s (5 s after a stall); and the last half minute kept,
             // so seeking back a little needs no fetch at all.

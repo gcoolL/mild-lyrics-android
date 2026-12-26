@@ -72,20 +72,27 @@ fun LibraryTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, canRead: Bool
     val tab = nav.libTab.takeIf { it in LIB_TABS } ?: "Songs"
     Column(Modifier.fillMaxSize()) {
         PageTitle("Library")
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 14.dp),
+        // On its side the order and the filter stand at the end of the tabs' own row.
+        val side = sideways()
+        val tabs: @Composable (Modifier) -> Unit = { m ->
+        val along = rememberScrollState()
+        Row((if (side) m.endFade({ along.canScrollForward }) else m).horizontalScroll(along).padding(start = 16.dp, end = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for (t in LIB_TABS) {
                 val on = t == tab
-                Box(Modifier.heightIn(min = 34.dp).clip(RoundedCornerShape(17.dp)).background(if (on) Mild.t else Mild.t(0.08f))
+                Box(Modifier.inSight(on).heightIn(min = 34.dp).clip(RoundedCornerShape(17.dp)).background(if (on) Mild.t else Mild.t(0.08f))
                     .clickable { nav.libTab = t }.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
                     Text(t, color = if (on) Mild.on else Mild.t(0.8f), fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 }
             }
         }
+        }
         val sorts = LIB_SORTS[tab]
         val sort = sorts?.let { o -> nav.libSort[tab]?.takeIf { it in o } ?: o.first() }.orEmpty()
         var query by remember(tab) { mutableStateOf("") }
-        if (sorts != null) SortBar(sorts, sort, { nav.libSort[tab] = it }, query, { query = it })
+        if (!side) tabs(Modifier.fillMaxWidth().padding(top = 14.dp))
+        // On its side the one bar holds the tabs whether there is an order or not, so a remote stays on the tab it pressed.
+        if (side || sorts != null) SortBar(sorts, sort, { nav.libSort[tab] = it }, query, { query = it }, if (side) tabs else null)
         val needsFiles = tab in setOf("Albums", "Saved lyrics", "On this phone")
         if (needsFiles && !canRead) {
             Box(Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp)) {
@@ -123,11 +130,12 @@ fun LibraryTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, canRead: Bool
                 if (songs.isEmpty()) Note("Liked songs and everything you play, in any player, land here.")
                 else if (shown.isEmpty()) Note("No songs match.")
                 else FadingColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(top = 10.dp, bottom = bottom)) {
-                    item {
+                    // Not while filtering on its side: over the keyboard there is height for one row and no more.
+                    if (!side || query.isBlank()) item {
                         Text("Liked songs and everything you have played", color = Mild.t(0.55f), fontSize = 13.5.sp,
                              fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp, bottom = 6.dp))
                     }
-                    itemsIndexed(shown, key = { i, t -> "$i|${t.title}|${t.artist}" }) { i, t ->
+                    rows(shown, side, key = { i, t -> "$i|${t.title}|${t.artist}" }) { i, t ->
                         val local = remember(t, tracks.size) { queue.localNamed(t.title, t.artist) }
                         if (local != null) SongRow(queue, local, kinds, likes, onPlay = { nav.playSpotify(shown, i) }, nav = nav)
                         else SpRow(t, kinds) { nav.playSpotify(shown, i) }
@@ -135,6 +143,8 @@ fun LibraryTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, canRead: Bool
                 }
             }
             "Albums" -> {
+                // With no connection, the albums as far as they are here: downloads and songs kept once heard with the files.
+                if (Offline.now) { HereAlbums(queue, nav, query, sort, bottom); return@Column }
                 val all = remember(tracks) { albumsOf(tracks) }
                 val albums = remember(all, sort, query) {
                     all.filter { hits(query, it.title, it.artist) }.let { l ->
@@ -147,7 +157,7 @@ fun LibraryTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, canRead: Bool
                 }
                 if (all.isEmpty()) Note("Albums on this phone show here.")
                 else if (albums.isEmpty()) Note("No albums match.")
-                else FadingGrid(GridCells.Adaptive(160.dp), Modifier.fillMaxSize(),
+                else FadingGrid(GridCells.Adaptive(if (isTv()) tvCard() else if (side) 132.dp else 160.dp), Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = bottom),
                     horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     items(albums, key = { it.id }) { a ->
@@ -174,7 +184,7 @@ fun LibraryTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, canRead: Bool
                 if (artists.isEmpty()) Note("Play some songs and their artists show here.")
                 else if (shown.isEmpty()) Note("No artists match.")
                 else FadingColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(top = 14.dp, bottom = bottom)) {
-                    items(shown, key = { it.first.lowercase() }) { (name, sub, art) ->
+                    rows(shown, side, key = { _, it -> it.first.lowercase() }) { _, (name, sub, art) ->
                         PlaceRow(name, sub, art, queue, round = true, artUrl = rememberArtistArt(name)) { nav.open(LibPage.Artist(name)) }
                     }
                 }
@@ -188,41 +198,28 @@ fun LibraryTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, canRead: Bool
                 if (got == null) Note("Looking through the lyrics on this phone…")
                 else if (got.isEmpty()) Note("No lyrics saved yet. Songs keep their words once they've played with them.")
                 else FadingColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(top = 14.dp, bottom = bottom)) {
-                    itemsIndexed(got, key = { _, p -> p.first.id }) { i, (t, q) ->
+                    rows(got, side, key = { _, p -> p.first.id }) { i, (t, q) ->
                         SongRow(queue, t, null, likes, onPlay = { queue.playList(got.map { it.first }, i) },
                                 tag = Kinds.label(q), nav = nav)
                     }
                 }
             }
-            else -> {
-                if (tracks.isEmpty()) { Note("Nothing on this phone that Android calls music."); StreamRadio(queue); return@Column }
-                FadingColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(top = 14.dp, bottom = bottom)) {
-                    item {
-                        Text("Played by Mild Lyrics itself · ${tracks.size} songs" +
-                             (if (queue.folder.isNotBlank()) " · ${folderName(queue.folder)}" else ""),
-                             color = Mild.t(0.55f), fontSize = 13.5.sp, fontWeight = FontWeight.Medium,
-                             modifier = Modifier.padding(start = 6.dp, bottom = 8.dp))
-                        Row(Modifier.padding(start = 6.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SmallButton("Shuffle all", primary = true) { queue.playList(tracks, shuffle = true) }
-                            SmallButton("Start radio", icon = Icons.shuffle) { queue.startRadio() }
-                        }
-                    }
-                    itemsIndexed(tracks, key = { _, t -> t.id }) { i, t ->
-                        SongRow(queue, t, kinds, likes, onPlay = { queue.playList(tracks, i) }, nav = nav)
-                    }
-                    item { StreamRadio(queue) }
-                }
-            }
+            else -> HereTab(queue, kinds, likes, nav, bottom)
         }
     }
 }
 
 /** A tab's order, a tap to the next, and a filter that opens under the search glyph. */
 @Composable
-private fun SortBar(options: List<String>, chosen: String, onSort: (String) -> Unit, query: String, onQuery: (String) -> Unit) {
+private fun SortBar(options: List<String>?, chosen: String, onSort: (String) -> Unit, query: String, onQuery: (String) -> Unit,
+                    lead: (@Composable (Modifier) -> Unit)? = null) {
     var open by remember(options) { mutableStateOf(query.isNotEmpty()) }
-    Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp)) {
+    Column(Modifier.padding(start = if (lead != null) 0.dp else 20.dp, end = if (options != null) 20.dp else 0.dp, top = if (lead != null) 0.dp else 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            // In one row with the tabs, an open filter takes their place.
+            if (lead != null) { if (open) MildField(query, onQuery, "Filter", Modifier.weight(1f).padding(start = 20.dp, end = 12.dp), autoFocus = query.isEmpty())
+                                else lead(Modifier.weight(1f)) }
+            if (options == null) return@Row
             Row(Modifier.heightIn(min = 32.dp).clip(RoundedCornerShape(16.dp)).background(Mild.t(0.06f))
                 .clickable { onSort(options[(options.indexOf(chosen) + 1) % options.size]) }
                 .padding(start = 12.dp, end = 10.dp)
@@ -231,7 +228,7 @@ private fun SortBar(options: List<String>, chosen: String, onSort: (String) -> U
                 Text(chosen, color = Mild.t(0.8f), fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 Glyph(Icons.chevronDown, 14.dp, Mild.t(0.6f), Modifier.padding(start = 4.dp))
             }
-            Spacer(Modifier.weight(1f))
+            if (lead == null) Spacer(Modifier.weight(1f)) else Spacer(Modifier.width(8.dp))
             Box(Modifier.size(36.dp).clip(RoundedCornerShape(18.dp)).background(if (open) Mild.t(0.12f) else Mild.t(0f))
                 .clickable { open = !open; if (!open) onQuery("") }
                 .semantics { contentDescription = if (open) "Close the filter" else "Filter" },
@@ -239,7 +236,7 @@ private fun SortBar(options: List<String>, chosen: String, onSort: (String) -> U
                 Glyph(if (open) Icons.close else Icons.search, 18.dp, Mild.t(0.75f))
             }
         }
-        if (open) MildField(query, onQuery, "Filter", Modifier.padding(top = 8.dp), autoFocus = query.isEmpty())
+        if (open && lead == null) MildField(query, onQuery, "Filter", Modifier.padding(top = 8.dp), autoFocus = query.isEmpty())
     }
 }
 
@@ -257,7 +254,7 @@ private fun Playlists(queue: Queue, likes: Likes, nav: Nav, bottom: Dp) {
     val top = remember(queue.version) { Suggest.top(station, 50) }
     val spotify = remember { lyrics.viewer.Settings(ctx) }.let { it.changed; SpotifyLib.loggedIn(ctx) }
     val mixes = remember(queue.version) { Suggest.mixes(station) }
-    remember { Imported.load(ctx); true }
+    remember { Mine.load(ctx); Smarts.load(ctx); true }
     FadingColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(top = 14.dp, bottom = bottom)) {
         item {
             @Suppress("UNUSED_EXPRESSION") likes.version
@@ -268,6 +265,15 @@ private fun Playlists(queue: Queue, likes: Likes, nav: Nav, bottom: Dp) {
             PlaceRow("Liked Songs on Spotify", "Your Spotify library", null, queue, heart = true) {
                 nav.open(LibPage.Spotify(SpotifyLib.LIKED, "Liked Songs", "Spotify"))
             }
+        }
+        // The reader's own, the newest first.
+        items(Mine.lists, key = { "mine" + it.id }) { p -> MineRow(p, queue) { nav.open(LibPage.Mine(p.id)) } }
+        item {
+            PlaceRow("New playlist", "Of songs from this phone and online", null, queue, tile = placeholderOf(285f)) { PlaylistMenu.new() }
+        }
+        items(Smarts.lists, key = { "smart" + it.id }) { s -> SmartRow(s) { nav.open(LibPage.Smart(s.id)) } }
+        item {
+            PlaceRow("New smart playlist", "Fills itself from rules", null, queue, tile = placeholderOf(265f)) { Smarts.editing = "" }
         }
         if (top.isNotEmpty()) item {
             PlaceRow("On Repeat", "The songs you have played most this month", null, queue,
@@ -286,27 +292,16 @@ private fun Playlists(queue: Queue, likes: Likes, nav: Nav, bottom: Dp) {
                 nav.open(LibPage.Radio)
             }
         }
-        // Playlists brought in from elsewhere (M3U, CSV), played from the phone where it can.
-        items(Imported.lists.size, key = { "imp" + Imported.lists[it].name }) { i ->
-            val p = Imported.lists[i]
-            PlaceRow(p.name, "${p.songs.size} songs \u00b7 Imported \u00b7 hold to remove", null, queue, tile = placeholderOf(285f),
-                     onLong = {
-                         Imported.drop(p)
-                         Undo.offer("Removed ${p.name}") { Imported.putBack(p, i) }
-                     }) {
-                queue.playNamed(p.songs)
-            }
-        }
         item {
             val importer = androidx.activity.compose.rememberLauncherForActivityResult(
                 androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
                 if (uri == null) return@rememberLauncherForActivityResult
-                val got = Imported.import(ctx, uri, queue.tracks)
+                val got = Mine.import(ctx, uri, queue.tracks)
                 android.widget.Toast.makeText(ctx, got.fold({ "Imported ${it.name}: ${it.songs.size} songs" },
                     { "Could not read that playlist: ${it.message}" }), android.widget.Toast.LENGTH_LONG).show()
             }
             PlaceRow("Import a playlist", "An .m3u, or a .csv from Exportify or TuneMyMusic", null, queue, tile = placeholderOf(205f)) {
-                importer.launch(arrayOf("audio/x-mpegurl", "audio/mpegurl", "text/csv", "text/comma-separated-values", "text/*", "*/*"))
+                importer.pick(ctx, arrayOf("audio/x-mpegurl", "audio/mpegurl", "text/csv", "text/comma-separated-values", "text/*", "*/*"))
             }
         }
         item {
@@ -332,7 +327,7 @@ private fun LibPageView(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, page
     val ctx = androidx.compose.ui.platform.LocalContext.current
     // Albums have a frame of their own: the cover's colours, from the top of the screen.
     if (page is LibPage.Album) { LocalAlbumPage(page, queue, kinds, likes, nav, tracks, bottom); return }
-    if (page is LibPage.OnlineAlbum) { OnlineAlbumPage(page, kinds, nav, bottom); return }
+    if (page is LibPage.OnlineAlbum) { OnlineAlbumPage(page, queue, kinds, nav, bottom); return }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(start = 12.dp, top = 8.dp)) {
             Row(Modifier.heightIn(min = 36.dp).clip(RoundedCornerShape(9.dp)).clickable { nav.back() }.padding(start = 8.dp, end = 12.dp),
@@ -353,7 +348,11 @@ private fun LibPageView(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, page
         }
         if (page is LibPage.Stats) { Box(Modifier.padding(top = 8.dp)) { StatsPage(queue) }; return@Column }
         if (page is LibPage.Radio) { RadioPage(queue, bottom); return@Column }
-        if (page is LibPage.Spotify) { SpotifyPage(page, kinds, nav, bottom); return@Column }
+        if (page is LibPage.Here) { HerePage(page, queue, kinds, likes, nav, bottom); return@Column }
+        if (page is LibPage.Tidy) { TidyPage(queue, bottom); return@Column }
+        if (page is LibPage.Smart) { SmartPage(page, queue, kinds, likes, nav, bottom); return@Column }
+        if (page is LibPage.Mine) { MinePage(page, queue, kinds, nav, bottom); return@Column }
+        if (page is LibPage.Spotify) { SpotifyPage(page, queue, kinds, nav, bottom); return@Column }
         if (page is LibPage.OnlineArtist) { OnlineArtistPage(page, queue, kinds, likes, nav, bottom); return@Column }
         if (page is LibPage.Person) { PersonPage(page, kinds, nav, bottom); return@Column }
         if (page is LibPage.Artist) { LocalArtistPage(page, queue, kinds, likes, nav, bottom); return@Column }
@@ -365,8 +364,9 @@ private fun LibPageView(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, page
             is LibPage.Shelf -> queue.byIds(page.ids).let { Triple(page.title, page.kind, it) }
             LibPage.Liked -> likes.among(tracks).let { Triple("Liked songs", "${it.size} songs", it) }
             LibPage.Stats, LibPage.Radio, is LibPage.Spotify, is LibPage.OnlineArtist, is LibPage.OnlineAlbum, is LibPage.Person,
-            is LibPage.Artist, is LibPage.ArtistSongs -> Triple("", "", emptyList())
+            is LibPage.Artist, is LibPage.ArtistSongs, is LibPage.Mine, is LibPage.Smart, is LibPage.Tidy, is LibPage.Here -> Triple("", "", emptyList())
         }
+        val side = sideways()
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(bottom = bottom)) {
             item {
                 if (page !is LibPage.Album || list.isEmpty()) Column(Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp)) {
@@ -379,7 +379,7 @@ private fun LibPageView(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, page
                     layout(c.maxWidth, pl.height) { pl.place(-pad, 0) }
                 }) { PlayShuffle({ queue.playList(list) }, { queue.playList(list, shuffle = true) }, Modifier.padding(bottom = 6.dp)) }
             }
-            itemsIndexed(list, key = { _, t -> t.id }) { i, t ->
+            rows(list, side, key = { _, t -> t.id }) { i, t ->
                 SongRow(queue, t, kinds, likes, onPlay = { queue.playList(list, i) },
                         lead = if (page is LibPage.Album && t.trackNo > 0) "${t.trackNo % 1000}" else null,
                         sub = if (page is LibPage.Album) t.artist else "${t.artist} · ${t.album}", nav = nav)
@@ -449,7 +449,7 @@ private fun LocalArtistPage(page: LibPage.Artist, queue: Queue, kinds: Kinds, li
         value = withContext(Dispatchers.IO) {
             val id = Catalogue.findArtist(name)
                 ?.takeIf { lyrics.player.Autoplay.norm(it.name) == lyrics.player.Autoplay.norm(name) }?.id ?: 0L
-            (if (id > 0) Catalogue.artist(id) else null)?.albums.orEmpty()
+            (if (id > 0) Catalogue.artist(id, songs.flatMap { listOf(it.title, it.album) }) else null)?.albums.orEmpty()
                 .associate { lyrics.player.Autoplay.norm(it.title) to it.type }
         }
     }
@@ -473,21 +473,23 @@ private fun LocalArtistPage(page: LibPage.Artist, queue: Queue, kinds: Kinds, li
         }.take(20).map { it.asSp() }
     }
     val art = rememberArtistArt(name)
+    val side = sideways()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom)) {
         item {
             Box(Modifier.padding(horizontal = 14.dp)) {
                 PageHead(art, name, listOfNotNull(
                     albums.size.takeIf { it > 0 }?.let { "$it album" + if (it == 1) "" else "s" },
                     singles.size.takeIf { it > 0 }?.let { "$it single" + if (it == 1) "" else "s" },
-                    songs.size.takeIf { it > 0 }?.let { "$it song" + if (it == 1) "" else "s" }).joinToString(" · "), round = true)
-            }
-            if (songs.isNotEmpty() || elsewhere.isNotEmpty()) Row(Modifier.padding(start = 20.dp, top = 6.dp, bottom = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallButton("Play", primary = true, icon = Icons.playFill) {
-                    if (songs.isNotEmpty()) queue.playList(songs) else nav.playSpotify(elsewhere, 0)
-                }
-                SmallButton("Shuffle", icon = Icons.shuffle) {
-                    if (songs.isNotEmpty()) queue.playList(songs, shuffle = true) else nav.playSpotify(elsewhere.shuffled(), 0)
+                    songs.size.takeIf { it > 0 }?.let { "$it song" + if (it == 1) "" else "s" }).joinToString(" · "), round = true) {
+                    if (songs.isNotEmpty() || elsewhere.isNotEmpty()) Row(Modifier.padding(top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SmallButton("Play", primary = true, icon = Icons.playFill) {
+                            if (songs.isNotEmpty()) queue.playList(songs) else nav.playSpotify(elsewhere, 0)
+                        }
+                        SmallButton("Shuffle", icon = Icons.shuffle) {
+                            if (songs.isNotEmpty()) queue.playList(songs, shuffle = true) else nav.playSpotify(elsewhere.shuffled(), 0)
+                        }
+                    }
                 }
             }
         }
@@ -501,7 +503,7 @@ private fun LocalArtistPage(page: LibPage.Artist, queue: Queue, kinds: Kinds, li
                     if (more) Glyph(Icons.chevronRight, 18.dp, Mild.t(0.55f), Modifier.padding(start = 4.dp))
                 }
             }
-            itemsIndexed(top, key = { _, t -> "s" + t.id }) { i, t ->
+            rows(top, side, key = { _, t -> "s" + t.id }) { i, t ->
                 Box(Modifier.padding(horizontal = 14.dp)) {
                     SongRow(queue, t, kinds, likes, onPlay = { queue.playList(top, i) }, lead = "${i + 1}", sub = t.album, nav = nav)
                 }
@@ -519,7 +521,7 @@ private fun LocalArtistPage(page: LibPage.Artist, queue: Queue, kinds: Kinds, li
         if (appears.isNotEmpty()) item(key = "appears") { AlbumShelf("Appears on", appears, queue, nav) { it.artist } }
         if (elsewhere.isNotEmpty()) {
             item { ShelfTitle("Heard elsewhere", Modifier.padding(start = 20.dp, top = 18.dp, bottom = 8.dp)) }
-            itemsIndexed(elsewhere, key = { i, t -> "el$i${t.title}" }) { i, t ->
+            rows(elsewhere, side, key = { i, t -> "el$i${t.title}" }) { i, t ->
                 Box(Modifier.padding(horizontal = 14.dp)) { SpRow(t, kinds) { nav.playSpotify(elsewhere, i) } }
             }
         }
@@ -541,6 +543,7 @@ private fun ArtistSongsPage(page: LibPage.ArtistSongs, queue: Queue, kinds: Kind
     val songs = remember(page.name, queue.tracks.size) {
         lyrics.player.songsBy(queue.tracks, page.name).sortedWith(compareBy({ it.album.lowercase() }, { it.place }))
     }
+    val side = sideways()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(bottom = bottom)) {
         item {
             PageHead("", page.name, "${songs.size} song" + if (songs.size == 1) "" else "s", round = true)
@@ -549,7 +552,7 @@ private fun ArtistSongsPage(page: LibPage.ArtistSongs, queue: Queue, kinds: Kind
                 SmallButton("Shuffle", icon = Icons.shuffle) { queue.playList(songs, shuffle = true) }
             }
         }
-        itemsIndexed(songs, key = { _, t -> t.id }) { i, t ->
+        rows(songs, side, key = { _, t -> t.id }) { i, t ->
             SongRow(queue, t, kinds, likes, onPlay = { queue.playList(songs, i) }, sub = "${t.artist} · ${t.album}", nav = nav)
         }
         if (songs.isEmpty()) item { Note("Nothing here.") }
@@ -557,34 +560,19 @@ private fun ArtistSongsPage(page: LibPage.ArtistSongs, queue: Queue, kinds: Kind
 }
 
 @Composable
-private fun Note(text: String) =
+internal fun Note(text: String) =
     Text(text, color = Mild.t(0.62f), fontSize = 15.sp, fontWeight = FontWeight.Medium, lineHeight = 21.sp,
          modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp))
 
 /** A radio that plays only from YouTube Music, from whatever the reader types. */
-@UnstableApi
-@Composable
-private fun StreamRadio(queue: Queue) {
-    if (!queue.canStream) return
-    var asking by remember { mutableStateOf(false) }
-    Box(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) { SmallButton("Streaming radio…") { asking = true } }
-    if (asking) {
-        var q by remember { mutableStateOf("") }
-        val go = { queue.startStreamRadio(query = q.trim()); asking = false }
-        MildDialog("Streaming radio", "Start", onConfirm = go, onDismiss = { asking = false }, enabled = q.isNotBlank(),
-                   note = "Start from a song or an artist; it keeps going with related songs from YouTube Music.") {
-            MildField(q, { q = it }, "e.g. Daft Punk", onDone = { if (q.isNotBlank()) go() })
-        }
-    }
-}
-
 /** A Spotify playlist, album or Liked Songs, read from Spotify; a song plays wherever it can. */
 @Composable
-private fun SpotifyPage(page: LibPage.Spotify, kinds: Kinds, nav: Nav, bottom: Dp) {
+private fun SpotifyPage(page: LibPage.Spotify, queue: Queue, kinds: Kinds, nav: Nav, bottom: Dp) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val list by produceState<List<SpTrack>?>(null, page.uri) {
         value = withContext(Dispatchers.IO) { SpotifyLib.tracks(ctx, page.uri) } ?: emptyList()
     }
+    val side = sideways()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(bottom = bottom)) {
         item {
             Column(Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 14.dp)) {
@@ -597,18 +585,23 @@ private fun SpotifyPage(page: LibPage.Spotify, kinds: Kinds, nav: Nav, bottom: D
                     Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SmallButton("Play", primary = true, icon = Icons.playFill) { nav.playSpotify(got, 0) }
                         SmallButton("Shuffle", icon = Icons.shuffle) { nav.playSpotify(got.shuffled(), 0) }
+                        DownloadButton(queue, nav, remember(got) { got.map { it.named() } }, page.title)
                     }
             }
         }
         val got = list
         when {
-            got == null -> item { Note("Asking Spotify…") }
+            got == null -> item { Note(if (Offline.now) Offline.say("It shows") else "Asking Spotify…") }
+            got.isEmpty() && Offline.now -> item { Note(Offline.say("It shows")) }
             got.isEmpty() -> item { Note(if (page.uri == SpotifyLib.LIKED) "Spotify didn't hand over your Liked Songs. Log in again in Settings → Accounts."
                                          else "Spotify didn't answer. Try again in a moment.") }
             else -> {
                 val album = page.uri.startsWith("spotify:album:")
                 val heads = if (album) discHeads(got.map { it.disc }) else emptyMap()
-                for ((i, t) in got.withIndex()) {
+                if (side && !album) rows(got, true, key = { i, t -> "$i${t.uri}" }) { i, t ->
+                    SpRow(t, kinds, lead = if (page.uri == SpotifyLib.GLOBAL_TOP) "${i + 1}" else null) { nav.playSpotify(got, i) }
+                }
+                else for ((i, t) in got.withIndex()) {
                     heads[i]?.let { d -> item(key = "disc$d") { DiscHead(d) } }
                     item(key = "$i${t.uri}") {
                         SpRow(t, kinds, lead = when {
@@ -624,14 +617,23 @@ private fun SpotifyPage(page: LibPage.Spotify, kinds: Kinds, nav: Nav, bottom: D
 }
 
 
-/** A big round picture over an artist's or a person's name. */
+/** A big round picture over an artist's or a person's name, and its [buttons] under that. */
 @Composable
-private fun PageHead(art: String, title: String, sub: String, round: Boolean) {
-    Column(Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)) {
-        if (art.isNotEmpty()) Art(art, art, 640, title, Modifier.fillMaxWidth(0.62f).aspectRatio(1f).padding(bottom = 14.dp),
+private fun PageHead(art: String, title: String, sub: String, round: Boolean, buttons: @Composable () -> Unit = {}) {
+    // On its side the picture stands beside the name, not a screen's height over it.
+    if (sideways()) Row(Modifier.padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (art.isNotEmpty()) Art(art, art, 320, title, Modifier.padding(end = 16.dp).size(104.dp), radius = 12.dp, round = round)
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Mild.t, fontSize = 26.sp, fontWeight = FontWeight.Black, lineHeight = 32.sp)
+            if (sub.isNotEmpty()) Text(sub, color = Mild.t(0.62f), fontSize = 14.5.sp, fontWeight = FontWeight.Medium, maxLines = 2)
+            buttons()
+        }
+    } else Column(Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)) {
+        if (art.isNotEmpty()) Art(art, art, 640, title, Modifier.fillMaxWidth(0.62f).padding(bottom = 14.dp).aspectRatio(1f),
                                   radius = 12.dp, round = round)
         Text(title, color = Mild.t, fontSize = 26.sp, fontWeight = FontWeight.Black, lineHeight = 32.sp)
         if (sub.isNotEmpty()) Text(sub, color = Mild.t(0.62f), fontSize = 14.5.sp, fontWeight = FontWeight.Medium, maxLines = 2)
+        buttons()
     }
 }
 /** "Asking…" until an answer, then "didn't answer" after ten seconds of none. */
@@ -649,7 +651,9 @@ private fun OnlineArtistPage(page: LibPage.OnlineArtist, queue: Queue, kinds: Ki
     val got by produceState<Catalogue.ArtistPage?>(null, page.id, page.name) {
         value = withContext(Dispatchers.IO) {
             val id = page.id.takeIf { it > 0 } ?: Catalogue.findArtist(page.name)?.id ?: 0L
-            if (id > 0) Catalogue.artist(id) else null
+            val who = lyrics.player.Autoplay.norm(page.name)
+            val heard = queue.tracks.filter { lyrics.player.Autoplay.artistOf(it.artist) == who }.flatMap { listOf(it.title, it.album) }
+            if (id > 0) Catalogue.artist(id, heard) else null
         }
     }
     val late = slow(got, page)
@@ -658,21 +662,23 @@ private fun OnlineArtistPage(page: LibPage.OnlineArtist, queue: Queue, kinds: Ki
         queue.tracks.filter { t -> t.artist.split(Regex("\\s*(?:,|&| feat\\.? | ft\\.? )\\s*")).any { lyrics.player.Autoplay.norm(it) == who } }
             .sortedWith(compareBy({ it.album.lowercase() }, { it.place }))
     }
+    val side = sideways()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(bottom = bottom)) {
         val p = got
         item {
-            PageHead(p?.artist?.art.orEmpty(), p?.artist?.name ?: page.name,
-                     p?.artist?.fans?.takeIf { it > 0 }?.let { "%,d fans".format(it) }.orEmpty(), round = true)
             val all = p?.top.orEmpty()
-            if (all.isNotEmpty() || mine.isNotEmpty()) Row(Modifier.padding(start = 6.dp, top = 6.dp, bottom = 8.dp),
+            PageHead(p?.artist?.art.orEmpty(), p?.artist?.name ?: page.name,
+                     p?.artist?.fans?.takeIf { it > 0 }?.let { "%,d fans".format(it) }.orEmpty(), round = true) {
+            if (all.isNotEmpty() || mine.isNotEmpty()) Row(Modifier.padding(top = 12.dp, bottom = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SmallButton("Play", primary = true, icon = Icons.playFill) { if (all.isNotEmpty()) nav.playSpotify(all, 0) else queue.playList(mine) }
                 SmallButton("Shuffle", icon = Icons.shuffle) { if (all.isNotEmpty()) nav.playSpotify(all.shuffled(), 0) else queue.playList(mine, shuffle = true) }
             }
+            }
         }
         if (mine.isNotEmpty()) {
             item { ShelfTitle("On this phone", Modifier.padding(start = 6.dp, top = 12.dp, bottom = 6.dp)) }
-            itemsIndexed(mine.take(10), key = { _, t -> "m" + t.id }) { i, t ->
+            rows(mine.take(10), side, key = { _, t -> "m" + t.id }) { i, t ->
                 SongRow(queue, t, kinds, likes, onPlay = { queue.playList(mine, i) }, sub = t.album, nav = nav)
             }
         }
@@ -682,20 +688,20 @@ private fun OnlineArtistPage(page: LibPage.OnlineArtist, queue: Queue, kinds: Ki
         }
         if (p.top.isNotEmpty()) {
             item { ShelfTitle("Top songs", Modifier.padding(start = 6.dp, top = 12.dp, bottom = 6.dp)) }
-            itemsIndexed(p.top, key = { i, t -> "t$i${t.title}" }) { i, t -> SpRow(t, kinds, lead = "${i + 1}") { nav.playSpotify(p.top, i) } }
+            rows(p.top, side, key = { i, t -> "t$i${t.title}" }) { i, t -> SpRow(t, kinds, lead = "${i + 1}") { nav.playSpotify(p.top, i) } }
         }
         for ((name, kind) in listOf("Albums" to "album", "Singles and EPs" to "single")) {
             val list = p.albums.filter { if (kind == "album") it.type == "album" || it.type.isEmpty() else it.type != "album" && it.type.isNotEmpty() }
             if (list.isEmpty()) continue
             item { ShelfTitle(name, Modifier.padding(start = 6.dp, top = 18.dp, bottom = 6.dp)) }
-            items(list, key = { "al" + it.id }) { a ->
+            rows(list, side, key = { _, it -> "al" + it.id }) { _, a ->
                 PlaceRow(a.title, listOf(a.year, a.type.replaceFirstChar { it.uppercase() }).filter { it.isNotEmpty() }.joinToString(" · "),
                          null, null, artUrl = a.art) { nav.open(LibPage.OnlineAlbum(a.id, a.title, a.artist)) }
             }
         }
         if (p.related.isNotEmpty()) {
             item { ShelfTitle("Fans also like", Modifier.padding(start = 6.dp, top = 18.dp, bottom = 6.dp)) }
-            items(p.related, key = { "ar" + it.id }) { a ->
+            rows(p.related, side, key = { _, it -> "ar" + it.id }) { _, a ->
                 PlaceRow(a.name, "Artist", null, null, round = true, artUrl = a.art) { nav.open(LibPage.OnlineArtist(a.id, a.name)) }
             }
         }
@@ -740,8 +746,7 @@ private fun LocalAlbumPage(page: LibPage.Album, queue: Queue, kinds: Kinds, like
     val songs = whole.map { it.first }
     val heads = remember(whole) { discHeads(whole.map { it.third }) }
     AlbumFrame(colors, nav) { top ->
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom)) {
-            item {
+        AlbumPanes(top, bottom, head = {
                 if (al == null || first == null) { Spacer(Modifier.height(top)); Note("Nothing here.") }
                 else {
                     val who = first.artist
@@ -753,7 +758,7 @@ private fun LocalAlbumPage(page: LibPage.Album, queue: Queue, kinds: Kinds, like
                     }
                     PlayShuffle({ queue.playList(songs) }, { queue.playList(songs, shuffle = true) }, Modifier.padding(bottom = 6.dp), colors)
                 }
-            }
+        }) {
             for ((i, row) in whole.withIndex()) {
                 heads[i]?.let { d -> item(key = "disc$d") { DiscHead(d) } }
                 val (t, lead) = row
@@ -795,7 +800,7 @@ private fun DiscHead(disc: Int) {
 
 /** An album from the online catalogue: its songs in order, each playing by name. */
 @Composable
-private fun OnlineAlbumPage(page: LibPage.OnlineAlbum, kinds: Kinds, nav: Nav, bottom: Dp) {
+private fun OnlineAlbumPage(page: LibPage.OnlineAlbum, queue: Queue, kinds: Kinds, nav: Nav, bottom: Dp) {
     val got by produceState<Catalogue.AlbumPage?>(null, page.id, page.title) {
         value = withContext(Dispatchers.IO) {
             val id = page.id.takeIf { it > 0 } ?: Catalogue.findAlbum(page.title, page.artist)?.id ?: 0L
@@ -805,9 +810,8 @@ private fun OnlineAlbumPage(page: LibPage.OnlineAlbum, kinds: Kinds, nav: Nav, b
     val late = slow(got, page)
     val colors = rememberAlbumColors(null, got?.album?.art)
     AlbumFrame(colors, nav) { top ->
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom)) {
-        val p = got
-        item {
+    val p = got
+    AlbumPanes(top, bottom, head = {
             val a = p?.album
             val who = a?.artist ?: page.artist
             AlbumHero(a?.title ?: page.title, who,
@@ -818,10 +822,12 @@ private fun OnlineAlbumPage(page: LibPage.OnlineAlbum, kinds: Kinds, nav: Nav, b
                 if (a != null && a.art.isNotEmpty()) Art(a.art, a.art, 640, a.title, m, radius = 12.dp)
             }
             if (p != null && p.tracks.isNotEmpty())
-                PlayShuffle({ nav.playSpotify(p.tracks, 0) }, { nav.playSpotify(p.tracks.shuffled(), 0) }, Modifier.padding(bottom = 6.dp), colors)
-        }
+                PlayShuffle({ nav.playSpotify(p.tracks, 0) }, { nav.playSpotify(p.tracks.shuffled(), 0) }, Modifier.padding(bottom = 6.dp), colors) {
+                    DownloadButton(queue, nav, remember(p) { p.tracks.map { it.named() } }, page.title, small = true, tint = colors?.accent)
+                }
+    }) {
         when {
-            p == null -> item { Note(if (late) "Couldn't find this album online. Try again in a moment." else "Loading…") }
+            p == null -> item { Note(if (Offline.now) Offline.say("This album shows") else if (late) "Couldn't find this album online. Try again in a moment." else "Loading…") }
             else -> {
                 val heads = discHeads(p.tracks.map { it.disc })
                 for ((i, t) in p.tracks.withIndex()) {

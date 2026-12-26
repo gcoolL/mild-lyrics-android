@@ -11,9 +11,13 @@ kotlin { jvmToolchain(21) }
 dependencies {
     api(project(":core:document"))
     testImplementation(kotlin("test"))
+    // The dictionary the app gives the auto split, so the tests cut Japanese with it too.
+    testImplementation(project(":core:syllables"))
 }
 
 tasks.test {
     useJUnitPlatform()
+    // The recorded answers are tens of megabytes of JSON.
+    maxHeapSize = "1536m"
     testLogging { showStandardStreams = true }
 }

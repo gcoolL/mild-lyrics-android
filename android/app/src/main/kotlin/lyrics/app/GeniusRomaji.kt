@@ -1,5 +1,6 @@
 package lyrics.app
 
+import lyrics.document.writeWhole
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -40,7 +41,7 @@ class GeniusRomaji(context: Context) {
             // failed connection is asked again next time.
             if (got != null || walk.faults.isEmpty()) {
                 held[tid] = map
-                runCatching { file(tid).writeText(JSONObject(map.mapKeys { it.key.toString() }).toString()) }
+                runCatching { file(tid).writeWhole(JSONObject(map.mapKeys { it.key.toString() }).toString()) }
             }
             map
         }

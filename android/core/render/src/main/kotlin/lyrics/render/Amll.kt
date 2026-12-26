@@ -1,6 +1,7 @@
 package lyrics.render
 
 import android.graphics.Canvas
+import lyrics.syllables.wordStarts
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -43,8 +44,12 @@ class Amll(v: View) : Flow(v) {
      */
     override val halo = false
 
-    /** Where down the window the line being sung sits. */
-    private val align = 0.35f
+    /**
+     * How many more lines the focus band fades out over instead of cutting off
+     * (the desktop's FOCUS_FADE): this column does not scroll, so a hard edge
+     * is seen.
+     */
+    private val focusFade = 3
 
     /** How much smaller a line that is not being sung is drawn. */
     private val scaleDown = 0.97
@@ -68,8 +73,28 @@ class Amll(v: View) : Flow(v) {
     /** How near a seek has to land to a line's start to count as a tap on it. */
     private val clickSnap = 0.05
 
+    /** A silence longer than this inside a word splits it for the emphasis (HOLE_MIN). */
+    private val holeMin = 0.02
+
     /** Under this a scale is not worth a transform. See [scaled]. */
     private val scaleEps = 5e-4
+
+    /** An ad-lib opens this much ahead of its own first word (ADLIB_EARLY). */
+    private val adlibEarly = 0.12
+    /** How much of the room an ad-lib opening ahead of its lead takes from above (ADLIB_LIFT). */
+    private val adlibLiftShare = 0.65f
+    private val adlibIn = 0.15
+    private val adlibOut = 0.6
+    /** The fade waits for this much of the room (in ad-lib heights), then comes in over this much more. */
+    private val roomFrom = 0.3f
+    private val roomOver = 0.6f
+
+    /**
+     * Only a document far longer than a song (text art, an hour-long file):
+     * lines a screen away at both ends of their move are put there, not swung
+     * (the desktop's LONG_DOC, renderers.md 2026-11-08).
+     */
+    private val longDoc = 400
 
     private var key: Any? = null
     private var ys = mutableListOf<Spring>()
@@ -82,6 +107,11 @@ class Amll(v: View) : Flow(v) {
     private var focalWas: Int? = null
     private var early = 0
     private var jolt = false
+    /** {ad-lib line: how far it has faded in} (Ad-libs only with their line). */
+    private var shown = HashMap<Int, Float>()
+    /** How far the column was last lifted for ad-libs opening ahead of their lead. */
+    private var lift = 0f
+    private val shutMemo = ArrayList<Pair<List<Any>, Pair<FloatArray, Float>>>()
 
     /**
      * A new SONG under the renderer means new springs.
@@ -129,7 +159,114 @@ class Amll(v: View) : Flow(v) {
         focalWas = null
         early = 0
         jolt = false
+        shown = HashMap()
+        lift = 0f
         return true
+    }
+
+    /**
+     * The focus band faded out over [focusFade] more lines instead of cut
+     * (`Amll.focus_trim`), since this column does not scroll.
+     */
+    override fun focusTrim(dist: Int): Pair<Float, Boolean>? {
+        if (adrift) return super.focusTrim(dist)        // nothing here to fade out into
+        val edge = v.focus + 1
+        if (dist <= edge) return if (dist == edge) 0.35f to true else 1.0f to false
+        val over = dist - edge
+        if (over > focusFade) return null
+        val k = 1f - over.toFloat() / (focusFade + 1)
+        return 0.35f * k * k to true
+    }
+
+    // ---- Ad-libs only with their line (renderers.md, 2026-10-19). The amll column only.
+
+    /**
+     * The ad-libs folded away this frame: every one whose lead (unless an
+     * interlude parts them) and own line are neither sounding nor focal, nor
+     * itself about to start ([adlibEarly] ahead).
+     */
+    internal fun shutAdlibs(live: List<Int>, focal: Int, pos: Double): kotlin.collections.Set<Int> {
+        if (!v.adlibsWithLine) return emptySet()
+        val lines = v.lines
+        val on = HashSet(live).apply { add(focal) }
+        val leads = adlibLeads()
+        for (i in leads.keys) {
+            val s = lines[i].start ?: continue
+            if (s - pos > 0.0 && s - pos <= adlibEarly) on.add(i)
+        }
+        // An interlude between them: it opens on its own clock, not with the lead.
+        fun stray(i: Int, lead: Int) = (min(i, lead) + 1 until max(i, lead)).any { lines[it].dots }
+        return leads.filter { (i, lead) -> i !in on && (lead !in on || stray(i, lead)) }.keys
+    }
+
+    /**
+     * The plan's offsets with shut ad-libs taking no room: each sits under the
+     * line after it, and its lead gets the ordinary gap back. Two kept: paint
+     * also asks for the column without the ad-libs opening ahead.
+     */
+    internal fun shutOffs(plan: Plan, shut: kotlin.collections.Set<Int>): Pair<FloatArray, Float> {
+        val key = listOf(System.identityHashCode(plan), shut, v.lineSpacing)
+        shutMemo.firstOrNull { it.first == key }?.let { return it.second }
+        val n = plan.lines.size
+        val offs = FloatArray(n)
+        var cur = 0f
+        for ((i, entry) in plan.lines.withIndex()) {
+            offs[i] = cur
+            if (i in shut) continue
+            var j = i + 1
+            while (j in shut) j++
+            cur += if (j == i + 1 || v.lines[i].credits.isNotEmpty()) {
+                // As the plan has it, so the column without folds is the plan's own.
+                (if (i + 1 < n) plan.lines[i + 1].off else plan.total) - entry.off
+            } else {
+                val nextBg = j < n && v.lines[j].background
+                entry.h + entry.face.height() * (if (v.lines[i].background || nextBg) 0.16f else 0.42f) * v.lineSpacing
+            }
+        }
+        val got = offs to cur
+        shutMemo.add(0, key to got)
+        while (shutMemo.size > 2) shutMemo.removeAt(shutMemo.size - 1)
+        return got
+    }
+
+    /** How far the column goes up for the ad-libs below the focal line that are out before their lead is. */
+    internal fun adlibLift(plan: Plan, shut: kotlin.collections.Set<Int>, focal: Int, total: Float): Float {
+        val ahead = adlibLeads().filter { (i, lead) -> i > focal && lead != focal && i !in shut }.keys
+        if (ahead.isEmpty()) return 0f
+        val folded = shutOffs(plan, shut + ahead).second
+        return adlibLiftShare * max(0f, total - folded)
+    }
+
+    /** {ad-lib: how far it has faded in}, eased towards out or in. Out is slow: [adlibFade] is the real fade. */
+    private fun showAdlibs(shut: kotlin.collections.Set<Int>, step: Double) {
+        val out = HashMap<Int, Float>()
+        if (v.adlibsWithLine) for (i in adlibLeads().keys) {
+            val want = if (i in shut) 0f else 1f
+            val o = shown[i]
+            out[i] = when {
+                o == null -> want
+                o < want -> min(want, o + (step / adlibIn).toFloat())
+                o > want -> max(want, o - (step / adlibOut).toFloat())
+                else -> o
+            }
+        }
+        shown = out
+    }
+
+    /**
+     * How strongly an ad-lib is drawn: its fade, held down until the line
+     * below has moved off far enough not to be printed through.
+     */
+    private fun adlibFade(i: Int, y: Float, h: Float): Float {
+        val o = shown[i] ?: 1f
+        if (o <= 0f) return 0f
+        val room = if (i + 1 < ys.size) ys[i + 1].value.toFloat() - y else h
+        return smooth01(o.toDouble()) * smooth01(((room - roomFrom * h) / (roomOver * h)).toDouble())
+    }
+
+    private fun smooth01(t: Double): Float {
+        val x = t.coerceIn(0.0, 1.0)
+        return (x * x * (3.0 - 2.0 * x)).toFloat()
     }
 
     /**
@@ -228,7 +365,10 @@ class Amll(v: View) : Flow(v) {
             super.paint(c, x0, width, height, at)
             return
         }
-        val plan = plan(width)
+        // With Hide idle gaps, as the desktop's own `plan` hands it.
+        val whole = plan(width)
+        readWords(whole)
+        val plan = gapped(whole, at)
         tookHeight(0f)
         if (plan.lines.isEmpty()) { clearMarks(); return }
 
@@ -242,11 +382,28 @@ class Amll(v: View) : Flow(v) {
         // Held by the reader: the page stays on the line they took it at, so
         // nothing animates while they look elsewhere. Letting go is then the
         // one glide back to the song.
-        val place = v.held.takeIf { it in plan.lines.indices } ?: focus
+        val reading = v.held in plan.lines.indices
+        val place = if (reading) v.held else focus
         val (stiff, damp) = springPolicy(isSeek, gapAt(place))
 
-        // The column is placed so the focused line sits on the align band.
-        val top = height * align - plan.lines[place].h / 2 - plan.lines[place].off
+        // Scrolled away, every ad-lib is out; back in sync they fold again.
+        val shut: kotlin.collections.Set<Int> = if (reading) emptySet() else shutAdlibs(live, focus, at)
+        if (fresh) shown = HashMap()
+        showAdlibs(shut, dt)
+        var total = plan.total
+        val offs = if (shut.isNotEmpty()) shutOffs(plan, shut).also { total = it.second }.first
+                   else FloatArray(plan.lines.size) { plan.lines[it].off }
+        val up = if (!reading && v.adlibsWithLine) adlibLift(plan, shut, focus, total) else 0f
+        if (up > lift + 0.5f) jolt = true       // one move with the ad-lib, not staggered
+        lift = up
+
+        // The column is placed so the focused line sits on the Line height band.
+        // Off by one moves only where the column sits: the sung line keeps its scale and its sharpness.
+        val aim = if (reading) place else troll.aim(v, place).coerceIn(plan.lines.indices)
+        val sits = height * v.focusHeight - plan.lines[aim].h / 2 - offs[aim] - up
+        val hunt = troll.shift(v, offs[aim], -height * 0.25f, max(height * 0.25f, total - height * 0.30f))
+        if (hunt != 0f) jolt = true             // one sweep, not a staggered wave
+        val top = sits - hunt
 
         val stride = plan.lines[place].h * 2.0f
         val shift = if (lastTop == null) 0f else top - lastTop!!
@@ -255,21 +412,33 @@ class Amll(v: View) : Flow(v) {
         // because a wave over a jump is the whole column arriving twice.
         val gentle = lastTop != null && shift >= -stride && shift <= 0.01f
         lastTop = top
-        var spacing = if (gentle && !(isSeek || fresh || jolt)) stagger else 0.0
+        var spacing = if (gentle && !v.calm && !(isSeek || fresh || jolt)) stagger else 0.0
         jolt = false
-        val small = 1.0 + (scaleDown - 1.0) * (1.0 - v.browse)
+        val small = if (v.calm) 1.0 else 1.0 + (scaleDown - 1.0) * (1.0 - v.browse)
         var delay = 0.0
+        val long = plan.lines.size > longDoc
         for ((i, entry) in plan.lines.withIndex()) {
-            val y = top + entry.off
+            val y = top + offs[i]
             val sp = ys[i]
+            val sc = scales[i]
+            val lit = i == focus || i in live
+            if (long) {
+                val h = entry.h
+                val cur = sp.value.toFloat()
+                if ((y + h < -height && cur + h < -height) || (y > 2 * height && cur > 2 * height)) {
+                    // Out of sight a screen away at both ends of its move: put there, not swung.
+                    if (abs(cur - y) > 0.5f || !sp.arrived()) sp.setPosition(y.toDouble())
+                    val goal = if (lit || !playing) 1.0 else small
+                    if (sc.value != goal || !sc.arrived()) sc.setPosition(goal)
+                    continue
+                }
+            }
             sp.setParams(stiff, damp, 0.9)
             if (fresh && i == focus) sp.setTarget(y.toDouble())
             else sp.setTarget(y.toDouble(), delay)
             sp.update(dt)
 
-            val sc = scales[i]
             sc.setParams(100.0, 25.0, 2.0)
-            val lit = i == focus || i in live
             sc.setTarget(if (lit || !playing) 1.0 else small, delay)
             sc.update(dt)
 
@@ -280,14 +449,41 @@ class Amll(v: View) : Flow(v) {
         }
 
         clearMarks()
-        val margin = 40f
+        val margin = if (adrift) height.toFloat() else 40f
+        troll.step(v, x0 * 2 + width, height.toFloat())
+        val last = ArrayList<() -> Unit>()
         for ((i, entry) in plan.lines.withIndex()) {
             val y = ys[i].value.toFloat()
+            if (v.creditsPin && v.lines[i].credits.isNotEmpty()) {
+                markAt(i, y + v.scroll, entry.h, x0 + entry.lo, x0 + entry.hi)
+                scaled(c, i, entry, scales[i].value.toFloat(), x0, width, pinCredits(v, y, entry.h, height), at, live)
+                continue
+            }
+            val fade = if (i in shown) adlibFade(i, y, entry.h) else 1f
+            if (fade <= 0.01f) {
+                markAt(i, y + v.scroll, 0f, x0 + entry.lo, x0 + entry.hi)
+                continue
+            }
             markAt(i, y + v.scroll, entry.h, x0 + entry.lo, x0 + entry.hi)
             if (y + v.pinnedShift >= height + margin || y + entry.h + v.pinnedShift <= -margin) continue
-            scaled(c, i, entry, scales[i].value.toFloat(), x0, width, y, at, live)
+            val s = scales[i].value.toFloat()
+            if (farCloud(i, live)) continue
+            if (v.clouds > 0f && (i in live || v.activation(i) > 0.02f)) {
+                last.add { scaled(c, i, entry, s, x0, width, y, at, live) }     // over the clouds of the rest
+                continue
+            }
+            if (fade < 0.99f) {
+                // Every opacity the line sets, scaled by the fade (the desktop's `faded`).
+                val keep = c.saveLayerAlpha(x0 - 40f, y - 40f, x0 + width + 40f, y + entry.h + 80f,
+                                            (fade * 255).toInt())
+                scaled(c, i, entry, s, x0, width, y, at, live)
+                c.restoreToCount(keep)
+            } else scaled(c, i, entry, s, x0, width, y, at, live)
         }
+        for (draw in last) draw()
     }
+
+    override val hunts = true
 
     /**
      * One line, under its own scale if it has one.
@@ -305,29 +501,18 @@ class Amll(v: View) : Flow(v) {
             return
         }
         c.save()
-        scaleAbout(c, s, x0, width, y, entry.h)
+        // About the side the line is set against, as Apple Music's own: about the column's middle,
+        // a left-set line shrinking to `scaleDown` slid its start ~13 px right and back at every switch.
+        val cx = when (alignOf(v.lines[i])) {
+            "left" -> x0 + entry.lo
+            "right" -> x0 + entry.hi
+            else -> x0 + width * 0.5f
+        }
+        scaleAbout(c, s, x0, width, y, entry.h, cx)
         paintLine(c, i, v.lines[i], entry, x0, y, at, live)
         c.restore()
     }
 
-    /**
-     * Held WORDS, not held syllables.
-     *
-     * This is the thing that stopped it firing at all on the desktop. AMLL
-     * asks about a WORD -- the merged chunk, with the whole note's length on
-     * it. The rows here are cut into SYLLABLES, and a note held two seconds
-     * over three of them has not one syllable lasting a second, so the gate
-     * turned every one of them down and nothing ever lit up.
-     *
-     * So the syllables are grouped back into the words they spell, the gate is
-     * asked about the word, and the characters are dealt back out to the
-     * syllables that own them.
-     *
-     * `syllHold` puts the unit back to the syllable, with its own bar. The
-     * bar is the density knob: over the desktop's 71,922 timed pieces, 1.0s
-     * lights 3.5% of them, 0.75s leaves something lit in a third of all lines,
-     * 0.5s in over half, and 0.4s in seven in ten.
-     */
     /**
      * No whole-syllable pop here, as on the desktop (`Amll.pop_of`): AMLL has
      * none. A held syllable moves through its emphasis, every other word only
@@ -379,119 +564,255 @@ class Amll(v: View) : Flow(v) {
         return out
     }
 
+    /**
+     * Held WORDS, not held syllables.
+     *
+     * AMLL asks about a WORD -- the merged chunk, with the whole note's length
+     * on it. The rows here are cut into SYLLABLES, so they are grouped back
+     * into the words they spell, the gate is asked about the word, and the
+     * characters are dealt back out to the syllables that own them.
+     *
+     * There was a setting that asked it of each syllable instead (Emphasis
+     * hold, `syll_hold`), on at 0.3s: over the desktop's own files it lit
+     * 18,985 words where this lights 4,535 at a Shortest pop of 0.7s, one
+     * syllable at a time. The desktop dropped it, and so does this.
+     */
     override fun emphPlan(rows: List<List<Stamped>>, pos: Double,
                           fm: Face, fade: Float): Map<Pair<Int, Int>, Emph> {
-        if (v.glowScale <= 0f && v.pop <= 0f && v.popGlow <= 0f) return emptyMap()
-        val bar = v.syllHold.toDouble()
+        if (v.glowScale <= 0f && v.pop <= 0f && v.popGlow <= 0f && v.jelly <= 0f) return emptyMap()
         val out = HashMap<Pair<Int, Int>, Emph>()
-        // The last word of the line is given half again, which is AMLL
-        // putting a button on the end of the phrase.
-        var tail: Pair<Int, Int>? = null
-        val byRow = rows.map { row ->
-            var runs = wordsOf(row).map { r -> r.filter { it.second.text.isNotBlank() } }
-                .filter { it.isNotEmpty() }
-            if (bar > 0.0) runs = runs.flatMap { run -> run.map { listOf(it) } }
-            runs
-        }
-        for ((ri, runs) in byRow.withIndex()) if (runs.isNotEmpty()) tail = ri to runs.size - 1
+        val prep = prepOf(rows, fm)
         val edge = v.lyricWidth.takeIf { it > 0f } ?: Float.MAX_VALUE
         val push = fm.height() * 0.83f * 0.1f
 
-        for ((ri, runs) in byRow.withIndex()) {
-            for ((wi, run) in runs.withIndex()) {
-                val core = run.joinToString("") { it.second.text }.trim()
-                val (s, e) = spanOf(run)
-                // Each letter's place at rest inside its fragment.
-                val units = run.map { unitsOf(it.second.text, fm) }
-                val flat = units.flatMap { us -> us.map { it.first } }
-                // A letter sets off when the fill reaches it, so the bend is
-                // one slope moving with the colour -- the desktop's `arrive`.
-                val arrive = mutableListOf<Double>()
-                for ((k, frag) in run.withIndex()) {
-                    val fs = frag.second.start ?: s ?: continue
-                    val fe = frag.second.end?.takeIf { it > fs } ?: fs
-                    val wide = max(1e-6f, fm.advance(frag.second.text.trim()))
-                    for ((_, ux) in units[k]) arrive.add(fs + (fe - fs) * (ux / wide))
-                }
-                val got = emphOf(core, s, e, pos, fm, (ri to wi) == tail,
-                                 v.glowScale, v.pop, flat, arrive.takeIf { it.size == flat.size },
-                                 voicedOf(run), bar, v.rise, v.popLinger, v.popGlow, fade) ?: continue
+        for (h in prep.held) {
+            val ri = h.ri; val wi = h.wi; val run = h.run; val units = h.units
+            val runs = prep.byRow[ri]
+            val got = emphOf(h.core, h.s, h.e, pos, fm, (ri to wi) == prep.tail,
+                             v.glowScale, v.pop, h.flat, h.arrive.takeIf { it.size == h.flat.size },
+                             h.voiced, v.rise, v.popLinger, v.popGlow, fade, prep.least, v.jelly, noteBar()) ?: continue
 
-                // Each letter's slot along the row: (x, width, fragment x, index).
-                data class Slot(val x: Float, val w: Float, val fx: Float, val i: Int)
-                val slots = ArrayList<Slot>()
-                var at = 0
-                for ((k, frag) in run.withIndex()) {
-                    val us = units[k]
-                    val total = fm.advance(frag.second.text.trimEnd())
-                    for ((gi, u) in us.withIndex()) {
-                        val end = if (gi + 1 < us.size) us[gi + 1].second else total
-                        slots.add(Slot(frag.second.x + u.second, max(0f, end - u.second), frag.second.x, at + gi))
-                    }
-                    at += us.size
+            // Each letter's slot along the row: (x, width, fragment x, index).
+            data class Slot(val x: Float, val w: Float, val fx: Float, val i: Int)
+            val slots = ArrayList<Slot>()
+            var at = 0
+            for ((k, frag) in run.withIndex()) {
+                val us = units[k]
+                val total = fm.advance(frag.second.text.trimEnd())
+                for ((gi, u) in us.withIndex()) {
+                    val end = if (gi + 1 < us.size) us[gi + 1].second else total
+                    slots.add(Slot(frag.second.x + u.second, max(0f, end - u.second), frag.second.x, at + gi))
                 }
-                if (slots.isEmpty() || slots.size != got.parts.size) continue
-                val left = slots[0].x
-                val plain = slots.last().x + slots.last().w - left
-                fun scaleOf(i: Int) = max(got.parts[i].scale, got.room)
-                fun wideOf(sl: Slot): Float { val sc = scaleOf(sl.i); return sl.w * sc + (sc - 1f) * push }
+                at += us.size
+            }
+            if (slots.isEmpty() || slots.size != got.parts.size) continue
+            val left = slots[0].x
+            val plain = slots.last().x + slots.last().w - left
+            fun scaleOf(i: Int) = max(got.parts[i].scale, got.room)
+            fun wideOf(sl: Slot): Float { val sc = scaleOf(sl.i); return sl.w * sc + (sc - 1f) * push }
 
-                // Outward from the word's middle: each letter moves by what the
-                // letters between it and the middle have grown, plus half its own.
-                val centre = left + plain * 0.5f
-                val extra = slots.map { wideOf(it) - it.w }
-                val mid = slots.indexOfFirst { it.x < centre && centre < it.x + it.w }.takeIf { it >= 0 }
-                val shift = FloatArray(slots.size)
-                var innerR: Float; var innerL: Float; val lo0: Int; val hi0: Int
-                if (mid == null) {
-                    val right = slots.indexOfFirst { it.x >= centre }.let { if (it < 0) slots.size else it }
-                    innerR = 0f; innerL = 0f; lo0 = right - 1; hi0 = right
-                } else {
-                    innerR = extra[mid] * 0.5f; innerL = innerR; lo0 = mid - 1; hi0 = mid + 1
-                }
-                for (i in hi0 until slots.size) { shift[i] = innerR + extra[i] * 0.5f; innerR += extra[i] }
-                for (i in lo0 downTo 0) { shift[i] = -(innerL + extra[i] * 0.5f); innerL += extra[i] }
+            // Outward from the word's middle: each letter moves by what the
+            // letters between it and the middle have grown, plus half its own.
+            val centre = left + plain * 0.5f
+            val extra = slots.map { wideOf(it) - it.w }
+            val mid = slots.indexOfFirst { it.x < centre && centre < it.x + it.w }.takeIf { it >= 0 }
+            val shift = FloatArray(slots.size)
+            var innerR: Float; var innerL: Float; val lo0: Int; val hi0: Int
+            if (mid == null) {
+                val right = slots.indexOfFirst { it.x >= centre }.let { if (it < 0) slots.size else it }
+                innerR = 0f; innerL = 0f; lo0 = right - 1; hi0 = right
+            } else {
+                innerR = extra[mid] * 0.5f; innerL = innerR; lo0 = mid - 1; hi0 = mid + 1
+            }
+            for (i in hi0 until slots.size) { shift[i] = innerR + extra[i] * 0.5f; innerR += extra[i] }
+            for (i in lo0 downTo 0) { shift[i] = -(innerL + extra[i] * 0.5f); innerL += extra[i] }
 
-                // Kept off its neighbours: a word spreads into half the space
-                // either side, never past its row's start or the column's edge.
-                val lo = if (wi > 0) {
-                    val pf = runs[wi - 1].last().second
-                    val pr = pf.x + fm.advance(pf.text.trimEnd())
-                    left - max(0f, left - pr) * 0.5f
-                } else left
-                val hi = if (wi + 1 < runs.size) {
-                    val nf = runs[wi + 1].first().second
-                    val nl = nf.x + fm.advance(nf.text.takeWhile { it.isWhitespace() })
-                    left + plain + max(0f, nl - left - plain) * 0.5f
-                } else max(left + plain, edge)
-                val sc0 = if (wi == 0) got.parts[slots[0].i].scale else scaleOf(slots[0].i)
-                val scn = scaleOf(slots.last().i)
-                fun reach(sh: FloatArray) = Pair(
-                    slots[0].x + sh[0] - slots[0].w * (sc0 - 1f) * 0.5f,
-                    slots.last().x + sh[sh.size - 1] + slots.last().w * (1f + (scn - 1f) * 0.5f))
-                val soft = push
-                var (le, re) = reach(shift)
-                val over = (re - le) - plain
-                val room = max(0f, (hi - lo) - plain)
-                if (over > 0f) {
-                    val keep = (over - knee(over - room, min(soft, room))) / over
-                    if (keep < 1f) { for (i in shift.indices) shift[i] *= keep; val r = reach(shift); le = r.first; re = r.second }
-                }
-                val d = knee(lo - le, min(soft, left - lo)) - knee(re - hi, min(soft, hi - left - plain))
-                if (d != 0f) for (i in shift.indices) shift[i] += d
+            // Kept off its neighbours: a word spreads into half the space
+            // either side, never past its row's start or the column's edge.
+            val lo = if (wi > 0) {
+                val pf = runs[wi - 1].last().second
+                val pr = pf.x + fm.advance(pf.text.trimEnd())
+                left - max(0f, left - pr) * 0.5f
+            } else left
+            val hi = if (wi + 1 < runs.size) {
+                val nf = runs[wi + 1].first().second
+                val nl = nf.x + fm.advance(nf.text.takeWhile { it.isWhitespace() })
+                left + plain + max(0f, nl - left - plain) * 0.5f
+            } else max(left + plain, edge)
+            val sc0 = if (wi == 0) got.parts[slots[0].i].scale else scaleOf(slots[0].i)
+            val scn = scaleOf(slots.last().i)
+            fun reach(sh: FloatArray) = Pair(
+                slots[0].x + sh[0] - slots[0].w * (sc0 - 1f) * 0.5f,
+                slots.last().x + sh[sh.size - 1] + slots.last().w * (1f + (scn - 1f) * 0.5f))
+            val soft = push
+            var (le, re) = reach(shift)
+            val over = (re - le) - plain
+            val room = max(0f, (hi - lo) - plain)
+            if (over > 0f) {
+                val keep = (over - knee(over - room, min(soft, room))) / over
+                if (keep < 1f) { for (i in shift.indices) shift[i] *= keep; val r = reach(shift); le = r.first; re = r.second }
+            }
+            val d = knee(lo - le, min(soft, left - lo)) - knee(re - hi, min(soft, hi - left - plain))
+            if (d != 0f) for (i in shift.indices) shift[i] += d
 
-                at = 0
-                for ((k, frag) in run.withIndex()) {
-                    val n = units[k].size
-                    if (n > 0) out[ri to frag.first] = Emph(
-                        (0 until n).map { gi ->
-                            val sl = slots[at + gi]
-                            got.parts[at + gi].copy(dx = sl.x + shift[at + gi] - sl.fx)
-                        }, got.radius, got.held, got.room, got.until)
-                    at += n
-                }
+            at = 0
+            for ((k, frag) in run.withIndex()) {
+                val n = units[k].size
+                if (n > 0) out[ri to frag.first] = Emph(
+                    (0 until n).map { gi ->
+                        val sl = slots[at + gi]
+                        got.parts[at + gi].copy(dx = sl.x + shift[at + gi] - sl.fx)
+                    }, got.radius, got.held, got.room, got.until, got.lit)
+                at += n
             }
         }
+        return out
+    }
+
+    /** One word that can be held, with everything about it that does not move with the song. */
+    private class HeldWord(val ri: Int, val wi: Int, val run: List<Pair<Int, Stamped>>, val core: String,
+                           val s: Double, val e: Double, val voiced: Double?,
+                           /** Each letter's place at rest inside its fragment. */
+                           val units: List<List<Pair<String, Float>>>,
+                           val flat: List<String>, val arrive: List<Double>)
+
+    private class Prep(val fm: Face, val size: Float, val least: Double, val starts: Any,
+                       val byRow: List<List<List<Pair<Int, Stamped>>>>, val tail: Pair<Int, Int>?,
+                       val held: List<HeldWord>)
+
+    private val preps = java.util.IdentityHashMap<List<List<Stamped>>, Prep>()
+
+    /**
+     * The words of a laid-out line, worked out once rather than every frame: how they group, and
+     * for those that can be held the letters' places and when the fill reaches each. A word the
+     * gate would turn away at any position is left out (the desktop's `_emph_prep`). Kept by the
+     * rows themselves, which the column's plan hands back until the layout changes.
+     */
+    private fun prepOf(rows: List<List<Stamped>>, fm: Face): Prep {
+        val least = heldBar()
+        val words = starts
+        preps[rows]?.let { if (it.fm === fm && it.size == fm.paint.textSize && it.least == least && it.starts === words) return it }
+        val byRow = rows.map { row ->
+            wordsOf(row).map { r -> r.filter { it.second.text.isNotBlank() } }
+                .filter { it.isNotEmpty() }
+                .flatMap { cjkWords(it) }
+                .flatMap { heldParts(it, least) }
+        }
+        // The last word of the line is given half again, which is AMLL
+        // putting a button on the end of the phrase.
+        val tail = byRow.indexOfLast { it.isNotEmpty() }.takeIf { it >= 0 }?.let { it to byRow[it].size - 1 }
+        val held = ArrayList<HeldWord>()
+        for ((ri, runs) in byRow.withIndex()) for ((wi, run) in runs.withIndex()) {
+            val core = textOf(run).trim()
+            val (s, e) = spanOf(run)
+            val voiced = voicedOf(run)
+            if (s == null || e == null || core.isEmpty() || !emphasized(core, voiced ?: (e - s), least)) continue
+            val units = run.map { unitsOf(it.second.text, fm) }
+            // A letter sets off when the fill reaches it, so the bend is
+            // one slope moving with the colour -- the desktop's `arrive`.
+            val arrive = ArrayList<Double>()
+            for ((k, frag) in run.withIndex()) {
+                val fs = frag.second.start ?: s
+                val fe = frag.second.end?.takeIf { it > fs } ?: fs
+                val wide = max(1e-6f, fm.advance(frag.second.text.trim()))
+                for ((_, ux) in units[k]) arrive.add(fs + (fe - fs) * (ux / wide))
+            }
+            held.add(HeldWord(ri, wi, run, core, s, e, voiced, units, units.flatMap { us -> us.map { it.first } }, arrive))
+        }
+        if (preps.size >= 256) preps.clear()
+        return Prep(fm, fm.paint.textSize, least, words, byRow, tail, held).also { preps[rows] = it }
+    }
+
+    /**
+     * How long a WORD must be held to bend: Pop words held over, or AMLL's own
+     * second where that is 0 (`Amll.held_bar`). Under Jelly lines nearly every word.
+     */
+    private fun heldBar(): Double = if (v.jelly > 0f) JELLY_BAR else noteBar()
+
+    /** What makes a word a held note, whatever Jelly lines lets in besides. */
+    private fun noteBar(): Double = if (v.popMin > 0f) v.popMin.toDouble() else EMP_MIN
+
+    /**
+     * A word with a silence inside it, as the runs the emphasis judges: the
+     * whole word where every part is held, else each part on its own, so only
+     * a held one moves (`Amll.held_parts`).
+     */
+    private fun heldParts(run: List<Pair<Int, Stamped>>, least: Double): List<List<Pair<Int, Stamped>>> {
+        val parts = ArrayList<MutableList<Pair<Int, Stamped>>>()
+        var lastEnd: Double? = null
+        for (kf in run) {
+            val f = kf.second
+            val s = f.start
+            if (parts.isNotEmpty() && lastEnd != null && s != null && s - lastEnd > holeMin) parts.add(ArrayList())
+            if (parts.isEmpty()) parts.add(ArrayList())
+            parts.last().add(kf)
+            f.end?.let { lastEnd = it }
+        }
+        if (parts.size < 2) return listOf(run)
+        val held = parts.all { part ->
+            emphasized(part.joinToString("") { it.second.text }.trim(), voicedOf(part) ?: 0.0, least)
+        }
+        return if (held) listOf(run) else parts
+    }
+
+    /**
+     * Where the words of a run of Japanese start, by the run's text: read off
+     * the main thread when the column is laid out ([readWords]), since the
+     * first one loads a dictionary. A run not here yet, or with no kana in it,
+     * goes a syllable at a time.
+     */
+    @Volatile private var starts: Map<String, kotlin.collections.Set<Int>> = emptyMap()
+    @Volatile private var readFor: Plan? = null
+
+    /** Read where the words start in every Japanese run of [plan], once per layout. */
+    internal fun readWords(plan: Plan, off: (() -> Unit) -> Unit = ::aside) {
+        if (readFor === plan) return
+        readFor = plan
+        preps.clear()
+        val runs = LinkedHashSet<String>()
+        for (ln in plan.lines) for (row in ln.rows) {
+            if (row.none { f -> f.text.any { it in '\u3040'..'\u30FF' } }) continue
+            for (r in wordsOf(row)) runs.add(textOf(r.filter { it.second.text.isNotBlank() }))
+        }
+        if (runs.all { it in starts }) return
+        off {
+            val got = HashMap<String, kotlin.collections.Set<Int>>()
+            for (t in runs) (starts[t] ?: wordStarts(t))?.let { got[t] = it }
+            if (readFor === plan) starts = got
+        }
+    }
+
+    private fun aside(work: () -> Unit) {
+        Thread(work, "amll-words").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+    }
+
+    private fun textOf(run: List<Pair<Int, Stamped>>): String = run.joinToString("") { it.second.text }
+
+    /**
+     * [run] cut where unspaced CJK meets: a line written without spaces is one
+     * word to [wordsOf]. Japanese is cut where a word starts, other CJK a
+     * syllable at a time (`Amll.cjk_words`): a kana is rarely held long enough
+     * alone, so Japanese hardly moved. Punctuation stays with the one before.
+     */
+    internal fun cjkWords(run: List<Pair<Int, Stamped>>): List<List<Pair<Int, Stamped>>> {
+        if (run.none { kf -> kf.second.text.any { isCjk(it.toString()) } }) return listOf(run)
+        val words = if (starts.isEmpty()) null else starts[textOf(run)]
+        val out = ArrayList<List<Pair<Int, Stamped>>>()
+        var cur = ArrayList<Pair<Int, Stamped>>()
+        var at = 0
+        for (kf in run) {
+            val text = kf.second.text
+            val core = text.trim()
+            val ink = at + (text.length - text.trimStart().length)
+            at += text.length
+            if (cur.isNotEmpty() && core.any { it.isLetterOrDigit() }) {
+                val a = cur.last().second.text.trim().takeLast(1).let { it.isNotEmpty() && isCjk(it) }
+                val b = core.take(1).let { isCjk(it) }
+                if ((a || b) && (words == null || !(a && b) || ink in words)) { out.add(cur); cur = ArrayList() }
+            }
+            cur.add(kf)
+        }
+        if (cur.isNotEmpty()) out.add(cur)
         return out
     }
 
@@ -513,15 +834,21 @@ class Amll(v: View) : Flow(v) {
      * Every light along the row: each finished word's end stays one, so an
      * unreached word keeps the glow of the one before it -- `Amll.sweep_of`.
      */
+    override val sweeps = true
+
     override fun sweepOf(row: List<Stamped>, ox: Float, pos: Double): FloatArray? {
         val edges = ArrayList<Float>()
         var any = false
+        val rtl = rowRtl(row)
         for (f in row) {
             val s = f.start ?: continue
             val e = f.end ?: continue
             if (f.text.isBlank()) continue
-            if (pos >= e) { edges.add(ox + f.x + f.w); any = true }
-            else if (pos > s) { edges.add(ox + f.x + f.w * ((pos - s) / max(1e-6, e - s)).toFloat()); any = true }
+            if (pos >= e) { edges.add(ox + f.x + if (rtl) 0f else f.w); any = true }
+            else if (pos > s) {
+                val part = ((pos - s) / max(1e-6, e - s)).toFloat()
+                edges.add(ox + f.x + f.w * (if (rtl) 1f - part else part)); any = true
+            }
         }
         return if (any) edges.toFloatArray() else null
     }

@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.serialization.json.*
 import lyrics.clock.Reading
@@ -36,9 +37,10 @@ import kotlin.math.min
  * the Worker relays bytes it cannot read. The room's "you" gives each side
  * the server's clock, so a listener's expected place is `pos + (server now - at)`.
  *
- * Not here yet: listeners suggesting songs (the sharer sends no `g`, so a
- * listener on the PC offers none), lock/new invite, carrying a share across a
- * restart, and voice chat.
+ * The exception is a listener's song suggestions, which the sharer answers.
+ *
+ * Not here: voice chat. Not here yet: lock/new invite, and carrying a share
+ * across a restart.
  */
 class ListenAlong private constructor(context: Context) {
     private val app = context.applicationContext
@@ -52,6 +54,9 @@ class ListenAlong private constructor(context: Context) {
     @Volatile var queue: Queue? = null
     /** Where the sharer's songs start here: the "Play songs in" setting. */
     @Volatile var playIn: () -> String = { "Auto" }
+
+    /** What to do with a listener's suggested song: "off", "ask" or "add" (`home_guests`). */
+    @Volatile var guests: () -> String = { "ask" }
 
     /** Bumped on every change the screens show. */
     var version by mutableIntStateOf(0); private set
@@ -93,6 +98,15 @@ class ListenAlong private constructor(context: Context) {
     private var endArmed = ""
     private var noWordBy = 0.0
     var started = 0L; private set
+    // suggestions
+    class Guest(val title: String, val artist: String, val length: Double)
+    /** Sharing: the suggestion on screen, waiting for its answer. */
+    var asking by mutableStateOf<Guest?>(null); private set
+    private val suggs = ArrayDeque<Guest>()
+    private val suggTimes = ArrayDeque<Double>()
+    private var suggAt = -99.0
+    /** Listening: the titles sent, not answered yet. */
+    private val sent = ArrayDeque<String>()
 
     private class Asked(val tid: String, val at: Double, val ourTid: String, val here: Boolean)
 
@@ -108,6 +122,8 @@ class ListenAlong private constructor(context: Context) {
     private fun wall() = System.currentTimeMillis() / 1000.0
     private fun serverNow() = wall() + offset
     private fun changed() { version++ }
+    /** The state goes out again at the next tick. */
+    internal fun resend() { last = null; changed() }
 
     // ---------------------------------------------------------------- what plays here
 
@@ -122,7 +138,7 @@ class ListenAlong private constructor(context: Context) {
         return r.pos + if (r.status == "Playing") max(0.0, System.nanoTime() / 1e9 - r.at) else 0.0
     }
 
-    private fun spotifyOf(r: Reading?): String = r?.tid?.takeIf { SPOTIFY_ID.matches(it) } ?: ""
+    private fun spotifyOf(r: Reading?): String = r?.tid?.takeIf { spotifyId(it) } ?: ""
 
     // ---------------------------------------------------------------- actions
 
@@ -147,6 +163,7 @@ class ListenAlong private constructor(context: Context) {
     /** Start sharing (or keep sharing); the invite to hand out. */
     fun share(): String {
         if (role != "host") {
+            if (!Sends.server) return ""
             stop(quiet = true)
             secret = Sealer.random(32)
             val hostKey = Sealer.hex(Sealer.random(16))
@@ -164,8 +181,9 @@ class ListenAlong private constructor(context: Context) {
 
     /** Follow the share behind [text]; false (and said why) where it is no invite. */
     fun join(text: String): Boolean {
-        val s = readInvite(text) ?: run { Pills.say("That is not a listen-along invite"); return false }
-        if (role == "host" && s.contentEquals(secret)) { Pills.say("That is your own invite"); return false }
+        val s = readInvite(text) ?: run { Pills.say("Not a listen-along invite"); return false }
+        if (role == "host" && s.contentEquals(secret)) { Pills.say("That's your own invite"); return false }
+        if (!Sends.server) { Sends.withServer { join(text) }; return false }
         stop(quiet = true)
         secret = s
         if (!connect("")) return false
@@ -174,7 +192,7 @@ class ListenAlong private constructor(context: Context) {
         started = System.currentTimeMillis()
         actAfter = mono() + 10.0
         main.removeCallbacks(tick); main.postDelayed(tick, TICK_MS)
-        Pills.say("Listening along — waiting for the song")
+        Pills.say("Waiting for the sharer's song")
         changed()
         return true
     }
@@ -183,6 +201,7 @@ class ListenAlong private constructor(context: Context) {
         if (role == "host" && link?.up == true && heard > 0) send(buildJsonObject { put("end", true) })
         link?.close()
         link = null; role = ""; heard = 0; want = null; last = null
+        suggs.clear(); suggTimes.clear(); asking = null; sent.clear()
         main.removeCallbacks(tick)
         if (!quiet) Pills.say("Listen along stopped")
         changed()
@@ -197,7 +216,7 @@ class ListenAlong private constructor(context: Context) {
         val now = mono()
         if (now - heldAt < SKIP_AGAIN) { heldAt = 0.0; stop(); return false }
         heldAt = now
-        Pills.say("The sharer picks the songs — ${if (what == "play") "pick it" else "skip"} again to stop listening along", 4.0)
+        Pills.say("${if (what == "play") "Pick it" else "Skip"} again to stop listening along", 4.0)
         return true
     }
 
@@ -235,16 +254,17 @@ class ListenAlong private constructor(context: Context) {
         }
         if (role == "hear" && m.str("t") == "gone" && hostGoneAt == 0.0) {
             hostGoneAt = mono()
-            Pills.say("The sharer dropped — waiting for them")
+            Pills.say("Lost the sharer, waiting")
             changed()
         }
     }
 
-    private fun failed(why: String) {
+    /** [short]: the same for the status popup, which has one line. */
+    private fun failed(why: String, short: String) {
         val was = role
         stop(quiet = true)
         error = was to why
-        Pills.say("Listen along ${if (was == "host") "sharing " else ""}ended — $why", 5.0)
+        Pills.say("${if (was == "host") "Sharing" else "Listen along"} ended: $short", 5.0)
         changed()
     }
 
@@ -260,7 +280,9 @@ class ListenAlong private constructor(context: Context) {
             "len" to JsonPrimitive(round(m?.length ?: 0.0, 2)), "pos" to JsonPrimitive(round(position(r), 3)),
             "on" to JsonPrimitive(r?.status == "Playing" && tid.isNotEmpty()))
         val art = m?.art.orEmpty()
-        if (art.startsWith("https://") && art.length <= ART_MAX) out["art"] = JsonPrimitive(art)
+        // Not one off a server at home: its address is the sharer's alone.
+        if (art.length <= ART_MAX && CoverHosts.known(art)) out["art"] = JsonPrimitive(art)
+        if (takes() && link?.asks == true) out["g"] = JsonPrimitive(1)     // listeners may suggest songs
         if (!m?.album.isNullOrEmpty() && r?.source == "local") out["album"] = JsonPrimitive(m!!.album)
         val (q, ident) = if (tid.isNotEmpty()) upcoming(out) else emptyList<JsonObject>() to emptyList()
         val qs = q.toMutableList(); val ids = ident.toMutableList()
@@ -325,7 +347,7 @@ class ListenAlong private constructor(context: Context) {
     // ---------------------------------------------------------------- listening
 
     private fun got(blob: ByteArray) {
-        if (role == "host") return          // a listener's suggestion: not taken yet
+        if (role == "host") { suggested(blob); return }
         if (role != "hear") return
         val raw = sealer?.unseal(blob) ?: return
         val st = runCatching { Json.parseToJsonElement(raw.decodeToString()) as? JsonObject }.getOrNull() ?: return
@@ -338,13 +360,19 @@ class ListenAlong private constructor(context: Context) {
         }
         (st["bye"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.let { back ->
             hostGoneAt = mono(); goneWait = back + BYE_MARGIN
-            Pills.say("The sharer is restarting Mild Lyrics — waiting for them")
+            Pills.say("The sharer is restarting, waiting")
             changed(); return
         }
         if (hostGoneAt > 0) changed()
         hostGoneAt = 0.0; goneWait = HOST_WAIT
+        (st["ans"] as? JsonObject)?.let { a ->
+            // Someone else's suggestion is not ours to show.
+            val t = a.str("t")
+            if (sent.remove(t)) Pills.say("${if ((a["ok"] as? JsonPrimitive)?.booleanOrNull == true) "Accepted" else "Rejected"}: $t", 4.0)
+            return
+        }
         if (st["end"]?.jsonPrimitive?.booleanOrNull == true) {
-            stop(quiet = true); Pills.say("The sharer stopped — listen along ended"); return
+            stop(quiet = true); Pills.say("The sharer stopped sharing"); return
         }
         val ok = st["tid"].isStr() && st["sp"].isStr() && st["pos"].isNum() && st["at"].isNum() &&
             (st["on"] as? JsonPrimitive)?.booleanOrNull != null
@@ -376,10 +404,10 @@ class ListenAlong private constructor(context: Context) {
     private fun hearTick() {
         val w = want
         if (hostGoneAt > 0 && mono() - hostGoneAt > goneWait) {
-            stop(quiet = true); Pills.say("The sharer did not come back — listen along ended"); return
+            stop(quiet = true); Pills.say("The sharer didn't come back"); return
         }
         if (w == null && noWordBy > 0 && mono() > noWordBy) {
-            stop(quiet = true); Pills.say("Nobody is sharing with that invite now — listen along ended"); return
+            stop(quiet = true); Pills.say("Nobody is sharing there now"); return
         }
         if (w == null || mono() < actAfter) return
         val now = mono()
@@ -475,19 +503,19 @@ class ListenAlong private constructor(context: Context) {
                 if (tid.isNotEmpty() && tid != a.ourTid && (a.here || w.str("sp").isEmpty())) mine[w.str("tid")] = tid
                 else if (now - a.at > PLAY_WAIT && warned != w.str("tid")) {
                     warned = w.str("tid")
-                    Pills.say("Could not start the song here — ${w.str("title").ifEmpty { "the sharer's song" }}", 4.0)
+                    Pills.say("Couldn't play: ${w.str("title").ifEmpty { "the sharer's song" }}", 4.0)
                 }
                 return
             }
         }
         val q = queue ?: return
-        val sp = w.str("sp")
+        val sp = w.str("sp").takeIf { spotifyId(it) }.orEmpty()     // 1.0.01 sent made-up ones too
         val first = SpTrack(if (sp.isNotEmpty()) "spotify:track:$sp" else "", w.str("title"), w.str("artist"),
-            w.str("album"), w.str("art").takeIf { it.startsWith("https://") }.orEmpty(), w["len"]?.jsonPrimitive?.doubleOrNull ?: 0.0)
+            w.str("album"), w.str("art").takeIf { it.length <= ART_MAX && CoverHosts.known(it) }.orEmpty(), w["len"]?.jsonPrimitive?.doubleOrNull ?: 0.0)
         if (first.title.isEmpty() && first.uri.isEmpty()) return
         val rest = (w["q"] as? JsonArray).orEmpty().mapNotNull { e ->
             val o = e as? JsonObject ?: return@mapNotNull null
-            val t = o.str("t"); val s = o.str("s").takeIf { SPOTIFY_ID.matches(it) }.orEmpty()
+            val t = o.str("t"); val s = o.str("s").takeIf { spotifyId(it) }.orEmpty()
             if (t.isEmpty() && s.isEmpty()) null
             else SpTrack(if (s.isNotEmpty()) "spotify:track:$s" else "", t, o.str("a"), "", "", o["l"]?.jsonPrimitive?.doubleOrNull ?: 0.0)
         }
@@ -500,17 +528,90 @@ class ListenAlong private constructor(context: Context) {
         }.start()
     }
 
+    // ---------------------------------------------------------------- suggestions
+
+    private fun takes() = guests() == "ask" || guests() == "add"
+
+    /** Listening, to a sharer who takes suggestions, through a room that passes them on. */
+    fun canSuggest(): Boolean = role == "hear" && link?.up == true && link?.asks == true && want?.get("g").isNum()
+
+    /** Send the sharer a song to queue, sealed like a state. */
+    fun suggest(title: String, artist: String, length: Double, spotify: String = "") {
+        if (!canSuggest()) return
+        val now = mono()
+        if (now - suggAt < ASK_GAP) { Pills.say("One suggestion at a time"); return }
+        val t = title.trim().take(CUT)
+        if (t.isEmpty()) return
+        val blob = sealer?.seal(compact(buildJsonObject {
+            put("v", 1)
+            putJsonObject("ask") {
+                put("t", t); put("a", artist.take(CUT)); put("l", round(length, 1))
+                if (spotifyId(spotify)) put("s", spotify)
+            }
+        })) ?: return
+        if (blob.size > ASK_MAX || link?.send(blob) != true) { Pills.say("Couldn't suggest that song"); return }
+        suggAt = now
+        sent.addLast(t); while (sent.size > ASKS_HELD) sent.removeFirst()
+        Pills.say("Suggested: $t")
+    }
+
+    /** Sharing: a listener's suggestion arrived. Checked, then queued or asked about. */
+    private fun suggested(blob: ByteArray) {
+        if (!takes() || blob.size > ASK_MAX) return
+        val e = sealer?.unseal(blob)?.let { raw -> runCatching { Json.parseToJsonElement(raw.decodeToString()) as? JsonObject }.getOrNull() }
+            ?.get("ask") as? JsonObject ?: return
+        val t = e.str("t").trim().take(CUT)
+        if (t.isEmpty()) return
+        val now = mono()
+        // More than a room of friends sends: dropped, unsaid.
+        if ((suggTimes.size == ASKS_A_MINUTE && now - suggTimes.first() < 60.0) || suggs.size >= ASKS_HELD) return
+        suggTimes.addLast(now); while (suggTimes.size > ASKS_A_MINUTE) suggTimes.removeFirst()
+        val g = Guest(t, e.str("a").take(CUT), ((e["l"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull ?: 0.0).coerceIn(0.0, 7200.0))
+        if (guests() == "add") take(g) else { suggs.addLast(g); if (asking == null) asking = suggs.removeFirstOrNull() }
+    }
+
+    /** The card's answer. */
+    fun answered(g: Guest, yes: Boolean) {
+        if (asking !== g) return
+        if (yes) take(g) else answer(g, false)
+        asking = suggs.removeFirstOrNull()
+    }
+
+    private fun take(g: Guest) {
+        val q = queue
+        // Another app's queue cannot be added to from here.
+        if (q == null || !(playIn() == "Mild Lyrics" || reading()?.source == "local")) {
+            Pills.say("Couldn't queue: ${g.title}", 4.0)
+            answer(g, false); return
+        }
+        q.enqueueGuest(Queue.Named(g.title, g.artist, "", g.length, ""))
+        Pills.say("Listener added: ${g.title}")
+        answer(g, true)
+        resend()
+    }
+
+    /** Tell the room what became of it: past the size of a state, so the room does not keep it as one. */
+    private fun answer(g: Guest, ok: Boolean) {
+        if (role != "host") return
+        val body = compact(buildJsonObject { put("v", 1); putJsonObject("ans") { put("t", g.title); put("ok", ok) } })
+        sealer?.seal(body + ByteArray(max(0, STATE_MAX + 1 - 32 - body.size)) { ' '.code.toByte() })?.let { link?.send(it) }
+    }
+
     // ---------------------------------------------------------------- the socket
 
     /** One WebSocket to a listen room; reconnects by itself after a drop. */
     private inner class Link(private val url: String) {
         @Volatile var up = false
+        /** The room passes listeners' suggestions on. */
+        var asks = false
         private var ws: WebSocket? = null
         private var closed = false
         private var openedOnce = false
-        private var tries = 0
+        private var tries = 0           // reconnects in a row that did not open
+        private var drops = 0           // and drops since it last held for STEADY: the back-off's place
+        private var upAt = 0L
         private val late = Runnable {
-            if (!up && ws != null) { ws?.cancel(); ws = null; again("Mild Lyrics' server did not answer") }
+            if (!up && ws != null) { ws?.cancel(); ws = null; again("Mild Lyrics' server did not answer", "no answer") }
         }
 
         init { open() }
@@ -539,7 +640,8 @@ class ListenAlong private constructor(context: Context) {
             val m = runCatching { Json.parseToJsonElement(t) as? JsonObject }.getOrNull() ?: return
             if (m.str("t") == "you") {
                 val now = (m["now"] as? JsonPrimitive)?.doubleOrNull ?: return
-                up = true; openedOnce = true; tries = 0
+                up = true; openedOnce = true; tries = 0; upAt = SystemClock.elapsedRealtime()
+                asks = (m["ask"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull == true
                 main.removeCallbacks(late)
                 if (link === this) { ready(now / 1000.0 - wall()); roomSaid(m) }
             } else if (link === this) roomSaid(m)
@@ -547,19 +649,22 @@ class ListenAlong private constructor(context: Context) {
 
         private fun dropped(why: String, code: Int) {
             if (closed) return
+            if (up && SystemClock.elapsedRealtime() - upAt > STEADY_MS) drops = 0
             ws = null; up = false
             main.removeCallbacks(late)
             if (link !== this) return
             changed()
-            if (code == FLOODED || code == 403 || code == 404) { closed = true; failed(plain(why, code)); return }
-            again(plain(why, code))
+            if (code == FLOODED || code == 403 || code == 404) { closed = true; failed(plain(why, code), brief(code)); return }
+            again(plain(why, code), brief(code))
         }
 
-        private fun again(why: String) {
+        private fun again(why: String, short: String) {
             if (closed) return
-            if (!openedOnce || tries >= TRIES) { closed = true; if (link === this) failed(why); return }
-            val wait = BACK_OFF[min(tries, BACK_OFF.size - 1)]
+            if (!openedOnce || tries >= TRIES) { closed = true; if (link === this) failed(why, short); return }
+            // A room that greets and drops at once is backed off from too, so the wait goes by drops.
+            val wait = BACK_OFF[min(drops, BACK_OFF.size - 1)]
             tries++
+            drops++
             main.postDelayed({ if (!closed && ws == null) open() }, wait * 1000L)
         }
 
@@ -583,7 +688,7 @@ class ListenAlong private constructor(context: Context) {
             one ?: synchronized(this) { one ?: ListenAlong(context).also { one = it } }
 
         /** An invite somebody opened (a link): asked about on screen. */
-        @Volatile var offered: String? = null
+        var offered by mutableStateOf<String?>(null)
 
         const val TICK_MS = 500L
         const val SETTLE_TICKS = 2
@@ -604,6 +709,8 @@ class ListenAlong private constructor(context: Context) {
         const val PLAY_WAIT = 8.0
         const val OPEN_WAIT_MS = 15000L
         const val PING_S = 25L
+        /** A link up this long starts the back-off over when it drops. */
+        const val STEADY_MS = 60_000L
         val BACK_OFF = longArrayOf(2, 5, 15, 30, 60)
         const val TRIES = 12
         const val HOST_WAIT = 15 * 60.0
@@ -618,8 +725,15 @@ class ListenAlong private constructor(context: Context) {
         const val QUEUE_GAP = 3.0
         const val STATE_MAX = 1024
         const val CUT = 80
+        const val ASK_MAX = 400
+        const val ASK_GAP = 6.0
+        const val ASKS_HELD = 8
+        const val ASKS_A_MINUTE = 10
         const val ART_MAX = 300
-        val SPOTIFY_ID = Regex("[A-Za-z0-9]{22}")
+        private val SPOTIFY_ID = Regex("[A-Za-z0-9]{22}")
+        private val MADE = Regex("[0-9a-f]{22}")
+        /** A real one: a song without gets a key of the same length, in hex ([lyrics.clock.songKey]). */
+        fun spotifyId(id: String) = SPOTIFY_ID.matches(id) && !MADE.matches(id)
         private val INVITE = Regex("""(?:ml-listen:|mild-lyrics://listen/?|/l#)([A-Za-z0-9_-]{43})""")
 
         fun codeOf(secret: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(secret)
@@ -642,6 +756,13 @@ class ListenAlong private constructor(context: Context) {
             429 -> "that listen along is full"
             FLOODED -> "the server closed it for sending too much"
             else -> why
+        }
+        private fun brief(code: Int) = when (code) {
+            404 -> "not on this server"
+            403 -> "already in use"
+            429 -> "it's full"
+            FLOODED -> "too much sent"
+            else -> "no connection"
         }
     }
 }

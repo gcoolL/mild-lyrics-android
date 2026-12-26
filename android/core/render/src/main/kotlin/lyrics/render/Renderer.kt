@@ -44,6 +44,60 @@ abstract class Renderer {
      */
     open val snap: Boolean = false
 
+    /**
+     * Whether a renderer that moves its own column looks away under Lost
+     * scrolling (see [Troll.shift]). One that scrolls is moved by the screen.
+     */
+    open val hunts: Boolean = false
+
+    /** What the Troll page keeps between frames. */
+    val troll = Troll()
+
+    /**
+     * Where to draw a credit block whose own top is [y]: there, unless Pin
+     * credits is on and that is past the screen's edge, then at the edge.
+     * Once the lyrics end (or before they start, on top) its own place is
+     * inside and wins, so it settles where it would have been unpinned.
+     */
+    protected fun pinCredits(v: View, y: Float, h: Float, height: Int): Float {
+        if (height <= 0 || !v.creditsPin) return y
+        val inset = height * PIN_INSET
+        // The page under a reader's finger is moved whole; the edge is not.
+        val seen = y + v.pinnedShift
+        return (if (v.creditsTop) kotlin.math.max(seen, inset) else kotlin.math.min(seen, height - inset - h)) - v.pinnedShift
+    }
+
+    /**
+     * The footer under the last line, its first baseline at [y].
+     *
+     * Dim and unanimated -- it is not part of the song and should never look
+     * like the next thing to be sung. The songwriters are the song's own
+     * credit and are drawn brighter than the rest, however many lines of them
+     * there are.
+     */
+    protected fun drawCredits(c: Canvas, v: View, ln: Line, x0: Float, y: Float, width: Float, align: String) {
+        val cfm = v.creditFace()
+        val paint = cfm.paint
+        val was = paint.color
+        paint.shader = null
+        var ry = y
+        for ((row, part) in creditRows(ln.credits, cfm, width)) {
+            val alpha = if (part == 0) 120 else 88
+            paint.color = (alpha shl 24) or 0x00EAEAEA
+            val w = cfm.advance(row)
+            val x = when (align) {
+                "center" -> x0 + (width - w) / 2
+                "right" -> x0 + width - w
+                else -> x0
+            }
+            c.drawText(row, x, ry, paint)
+            drawCreditLinks(c, row, part, x, ry, cfm, alpha, v.creditLinks, v.creditHot)
+            drawCreditFaces(c, row, x, ry, cfm, v.creditFaces)
+            ry += cfm.height() * 1.4f
+        }
+        paint.color = was
+    }
+
     /** Where each line was drawn, in content space. */
     var lineRects: List<LineRect> = emptyList()
         protected set
@@ -111,6 +165,9 @@ abstract class Renderer {
     open fun lineScale(i: Int): Float = 1.0f
 
     companion object {
+        /** Pinned credits stand this share of the height off the edge. */
+        const val PIN_INSET = 0.08f
+
         /**
          * Put the canvas under line [i]'s scale. The caller has saved.
          *
@@ -120,8 +177,7 @@ abstract class Renderer {
          * fraction that grows with the distance from it.
          */
         fun scaleAbout(c: Canvas, s: Float, x0: Float, width: Float,
-                       y: Float, h: Float) {
-            val cx = x0 + width * 0.5f
+                       y: Float, h: Float, cx: Float = x0 + width * 0.5f) {
             val cy = y + h * 0.5f
             c.translate(cx, cy)
             c.scale(s, s)

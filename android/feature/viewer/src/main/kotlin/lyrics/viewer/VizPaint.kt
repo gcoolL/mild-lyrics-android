@@ -11,6 +11,7 @@ import android.graphics.Shader
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -30,10 +31,12 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /** The desktop's `VIZ_MODES`. */
-val VIZ_MODES = listOf("bloom", "pulse", "bars", "tide", "lines", "confetti", "prism", "halo")
+val VIZ_MODES = listOf("bloom", "pulse", "bars", "tide", "lines", "confetti", "prism", "halo", "ncs")
+/** The desktop's `ART_VIZ_MODES`: what Visualiser on cover draws. */
+val ART_VIZ_MODES = listOf("halo", "ncs")
 private val VIZ_HUSH = setOf("lines", "prism", "confetti", "halo")
 private val VIZ_NEEDS = mapOf("bloom" to "pitch", "bars" to "pitch", "pulse" to "beats", "tide" to "segs",
-                              "lines" to "pitch", "confetti" to "beats", "prism" to "beats", "halo" to "pitch")
+                              "lines" to "pitch", "confetti" to "beats", "prism" to "beats", "halo" to "pitch", "ncs" to "segs")
 private const val VIZ_ALPHA = 124
 private const val VIZ_SAT = 0.52f
 private const val VIZ_RING = 1.35
@@ -41,15 +44,19 @@ private const val VIZ_TEETH = 180
 
 /**
  * The visualiser, drawn over the finished wall -- the desktop's `viz_layer`
- * and its eight `_viz_*` modes, added (Plus) onto what is behind the words.
+ * and its `_viz_*` modes, added (Plus) onto what is behind the words.
  *
  * The desktop paints them into a reduced pixmap because QPainter is software;
  * here they go straight onto the GPU canvas at full size, so the shapes are the
  * desktop's in the layer's own proportions and nothing is scaled up.
  */
 class VizPainter {
+    // Two poles in a row for each: one alone answers a step in the loudness with a corner.
+    private var lvl1 = 0.0
     private var lvl = 0.0
+    private var kick1 = 0.0
     private var kick = 0.0
+    private val ch1 = DoubleArray(12)
     private var tone = 0.0
     private val ch = DoubleArray(12)
     private var at = 0L
@@ -64,7 +71,9 @@ class VizPainter {
     private val hush = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
     private val layer = Paint()
     private var strength = 1f
-    private var section = 0
+    /** The song's section, eased: a new one cross-fades the colours round. */
+    private var section = 0.0
+    private var ncs: NcsPainter? = null
     private lateinit var tint: IntArray
 
     /** Whether there is anything to draw: a beat with what this mode reads, and a palette. */
@@ -90,12 +99,15 @@ class VizPainter {
     /** Everything the modes read, eased (fast attack, ~1/3 s release); unvoiced chroma replaced by loudness. */
     private fun bands(beat: Beat, pos: Double, dt: Double): DoubleArray {
         val want = beat.chroma(pos)
-        lvl = ease(lvl, beat.level(pos), dt, 0.09, 0.38)
-        kick = ease(kick, beat.energy(pos), dt, 0.035, 0.16)
+        lvl1 = ease(lvl1, beat.level(pos), dt, 0.06, 0.22)
+        lvl = ease(lvl, lvl1, dt, 0.06, 0.22)
+        kick1 = ease(kick1, beat.energy(pos), dt, 0.03, 0.10)
+        kick = ease(kick, kick1, dt, 0.03, 0.10)
         tone = ease(tone, if (want != null) beat.voiced(pos) else tone, dt, 0.60, 0.60)
         for (i in 0 until 12) {
-            val goal = if (want != null && i < want.size) tone * want[i] + (1.0 - tone) * lvl else 0.0
-            ch[i] = ease(ch[i], goal, dt, 0.045, 0.320)
+            val goal = if (want != null && i < want.size) tone * want[i] + (1.0 - tone) * lvl1 else 0.0
+            ch1[i] = ease(ch1[i], goal, dt, 0.05, 0.20)
+            ch[i] = ease(ch[i], ch1[i], dt, 0.05, 0.20)
         }
         return ch
     }
@@ -111,7 +123,21 @@ class VizPainter {
 
     private fun a(f: Double): Int = (VIZ_ALPHA * f * strength).toInt().coerceIn(0, 255)
     private fun col(c: Int, alpha: Int) = (c and 0x00FFFFFF) or (alpha.coerceIn(0, 255) shl 24)
-    private fun tintAt(i: Int) = tint[Math.floorMod(i, tint.size)]
+    private fun tintAt(i: Int): Int {
+        val at = kotlin.math.floor(section).toInt()
+        val f = section - at
+        val a = tint[Math.floorMod(i + at, tint.size)]
+        if (f < 0.002 || tint.size < 2) return a
+        val b = tint[Math.floorMod(i + at + 1, tint.size)]
+        if (f > 0.998) return b
+        fun mix(shift: Int) = (((a ushr shift) and 255) * (1 - f) + ((b ushr shift) and 255) * f).toInt() shl shift
+        return mix(24) or mix(16) or mix(8) or mix(0)
+    }
+
+    /** A jump of several sections (a new song, a seek) is taken at once. */
+    private fun stepSection(goal: Double, dt: Double) {
+        section = if (Math.abs(goal - section) > 2.5) goal else ease(section, goal, dt, 0.5, 0.5)
+    }
 
     /**
      * Moves the drift on by one frame at today's speed. Summed, not taken as
@@ -129,16 +155,18 @@ class VizPainter {
      * [now] is seconds on a monotonic clock, [pos] the song's position.
      */
     fun paint(c: Canvas, w: Float, h: Float, beat: Beat, pos: Double, now: Long, mode: String, palette: List<Color>,
-              viz: Float, vis: Float, motion: Float, sectionOn: Boolean) {
+              viz: Float, vis: Float, motion: Float, sectionOn: Boolean, song: String = "") {
         val dt = if (at == 0L) 1 / 60.0 else min(0.25, (now - at) / 1e9)
         at = now
         val b = bands(beat, pos, dt)
         advance(beat, dt, motion)
+        stepSection(if (sectionOn) beat.section(pos).toDouble() else 0.0, dt)
         if (vis <= 0.004f || palette.isEmpty()) return
         strength = viz
         tint = tints(palette)
-        section = if (sectionOn) beat.section(pos) else 0
-        layer.alpha = (vis * 255).toInt().coerceIn(0, 255)
+        // The sphere is one lit picture, added to the wall whole; the others add as they draw.
+        layer.xfermode = if (mode == "ncs") add else null
+        layer.alpha = (vis * (if (mode == "ncs") viz else 1f) * 255).toInt().coerceIn(0, 255)
         val save = c.saveLayer(0f, 0f, w, h, layer)
         when (mode) {
             "pulse" -> pulse(c, w, h, beat, pos)
@@ -148,6 +176,7 @@ class VizPainter {
             "confetti" -> confetti(c, w, h, b, beat, pos)
             "prism" -> prism(c, w, h, b, phase)
             "halo" -> halo(c, w, h, b, beat, pos, phase)
+            "ncs" -> min(w, h).let { side -> sphere(c, (w - side) / 2, (h - side) / 2, side, beat, song, pos, now) }
             else -> bloom(c, w, h, b, phase)
         }
         if (mode in VIZ_HUSH) {
@@ -158,6 +187,36 @@ class VizPainter {
         }
         c.restoreToCount(save)
     }
+
+    /**
+     * The cover visualiser, on a square [side] wide where the cover would be:
+     * [mode] "halo" or "ncs", whether or not anything has been heard yet.
+     */
+    fun paintCover(c: Canvas, side: Float, beat: Beat, pos: Double, now: Long, mode: String, palette: List<Color>,
+                   motion: Float, sectionOn: Boolean, song: String) {
+        val dt = if (at == 0L) 1 / 60.0 else min(0.25, (now - at) / 1e9)
+        at = now
+        val b = bands(beat, pos, dt)
+        advance(beat, dt, motion)
+        stepSection(if (sectionOn) beat.section(pos).toDouble() else 0.0, dt)
+        if (palette.isEmpty()) return
+        tint = tints(palette)
+        val save = c.save()
+        c.clipRect(0f, 0f, side, side)
+        if (mode == "ncs") sphere(c, 0f, 0f, side, beat, song, pos, now)
+        else {
+            strength = 1.6f
+            val m = side * 0.08f
+            c.translate(m, m)
+            halo(c, side - 2 * m, side - 2 * m, b, beat, pos, phase)
+        }
+        c.restoreToCount(save)
+    }
+
+    private fun sphere(c: Canvas, x: Float, y: Float, side: Float, beat: Beat, song: String, pos: Double, now: Long) =
+        (ncs ?: NcsPainter().also { ncs = it }).paint(c, x, y, side, beat, song, pos, now, tintAt(0))
+
+    fun stop() { ncs?.stop(); ncs = null }
 
     private fun radial(cx: Float, cy: Float, r: Float, colors: IntArray, stops: FloatArray) =
         RadialGradient(cx, cy, max(1f, r), colors, stops, Shader.TileMode.CLAMP)
@@ -176,7 +235,7 @@ class VizPainter {
             lifts = DoubleArray(n) { 0.5 * lifts[it] + 0.5 * (0.10 + 0.90 * (lifts[it] - base) / reach) }
         }
         for (i in 0 until n) {
-            val col = tintAt(i + section)
+            val col = tintAt(i)
             val ph = i * 2.399
             val lift = lifts[i]
             val k = kick * (1.0 - 0.18 * i)
@@ -198,7 +257,7 @@ class VizPainter {
             val age = ((pos - start) / VIZ_RING).coerceIn(0.0, 1.0)
             val al = a(1.9 * (1.0 - age).pow(1.7) * strengthOf * (0.45 + 0.55 * lvl))
             if (al <= 0) continue
-            val col = tintAt(i + section)
+            val col = tintAt(i)
             val r = span * (0.05 + 1.15 * age).toFloat()
             val thick = span * (0.04 + 0.13 * age).toFloat()
             val out = r + thick
@@ -209,7 +268,7 @@ class VizPainter {
             fill.shader = radial(cx, cy, out, colors, stops)
             c.drawRect(0f, 0f, w, h, fill)
         }
-        val core = tintAt(section)
+        val core = tintAt(0)
         val al = a(0.35 + 0.60 * kick)
         fill.shader = radial(cx, cy, span * 0.42f, intArrayOf(col(core, al), col(core, 0)), floatArrayOf(0f, 1f))
         c.drawRect(0f, 0f, w, h, fill)
@@ -225,7 +284,7 @@ class VizPainter {
             val cls = (j * 7) % 12
             val v = bands[cls] * bands[cls]
             val tall = (floor * (0.05 + 0.80 * v * (0.40 + 0.60 * lvl) + 0.09 * kick)).toFloat()
-            val col = tintAt(j * n / 12 + section)
+            val col = tintAt(j * n / 12)
             val al = a(0.45 + 0.55 * v)
             fill.shader = LinearGradient(0f, floor, 0f, floor - tall,
                 intArrayOf(col(col, al), col(col, al / 2), col(col, 0)), floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP)
@@ -238,7 +297,7 @@ class VizPainter {
     private fun tide(c: Canvas, w: Float, h: Float, t0: Double) {
         val t = t0 * 2.6
         for (i in 0 until min(3, tint.size)) {
-            val col = tintAt(i + section)
+            val col = tintAt(i)
             val base = h * (0.68 + 0.10 * i)
             val amp = h * (0.035 + 0.085 * lvl + 0.035 * kick) * (1.0 - 0.22 * i)
             val path = Path().apply { moveTo(0f, h) }
@@ -285,7 +344,7 @@ class VizPainter {
         for (k in 0 until count) {
             val al = a(1.8 * (1.0 - 0.7 * k / count) * (0.5 + 0.5 * lvl))
             if (al <= 0) continue
-            stroke.color = col(tintAt(k + section), al)
+            stroke.color = col(tintAt(k), al)
             val path = Path()
             for (s in 0..steps) {
                 val u = s.toDouble() / steps
@@ -315,7 +374,7 @@ class VizPainter {
             val rng = java.util.Random(i * 7919L)
             val hu = hue.getOrPut(i) { home }
             for (k in 0 until 6) {
-                val col = tintAt(hu + (k % 2) + section)
+                val col = tintAt(hu + (k % 2))
                 val x = w * rng.nextDouble() + span * 0.10 * (rng.nextDouble() - 0.5) * age
                 val y = h * rng.nextDouble() + h * 0.12 * age * age
                 val r = span * (0.012 + 0.035 * rng.nextDouble()) * (0.6 + 0.8 * strengthOf) * (0.7 + 0.5 * age) * grow
@@ -336,7 +395,7 @@ class VizPainter {
         val span = reach / 0.40
         for (j in 0 until 12) {
             val v = vals[j]
-            val col = tintAt(j * n / 12 + section)
+            val col = tintAt(j * n / 12)
             val ang = j * PI / 6.0 + t * 0.15
             val rr = reach * (1.0 + 0.06 * kick) * (1.0 + 0.10 * sin(t + j))
             val x = cx + rr * cos(ang); val y = cy + rr * sin(ang)
@@ -353,14 +412,14 @@ class VizPainter {
         val cx = w * 0.5; val cy = h * 0.5
         val span = min(w, h).toDouble()
         slots(c, cx, cy, span * 0.40, fifths(bands), t, filled = false, weight = 1.0)
-        val col = tintAt(section)
+        val col = tintAt(0)
         val r = span * (0.26 + 0.06 * lvl + 0.04 * kick)
         for ((wd, al) in listOf(0.10 to 0.35, 0.045 to 0.7, 0.015 to 1.6)) {
             stroke.color = col(col, a(al * (0.45 + 0.55 * kick + 0.2 * lvl)))
             stroke.strokeWidth = max(1f, (span * wd).toFloat())
             c.drawPath(tri(cx, cy, r, t), stroke)
         }
-        stroke.color = col(tintAt(section + 1), a(0.8 * (0.4 + 0.6 * lvl)))
+        stroke.color = col(tintAt(1), a(0.8 * (0.4 + 0.6 * lvl)))
         stroke.strokeWidth = max(1f, (span * 0.008).toFloat())
         c.drawPath(tri(cx, cy, r * 0.62, -t * 1.3 + PI), stroke)
     }
@@ -392,7 +451,7 @@ class VizPainter {
             if (s < VIZ_TEETH && s % 2 == 0) { spokes.add(ix); spokes.add(iy); spokes.add(ox); spokes.add(oy) }
         }
         outer.close(); inner.close()
-        val col = tintAt(section)
+        val col = tintAt(0)
         val f = 0.55 + 0.30 * lvl + 0.25 * kick
         val aWide = a(0.30 * f)
         val aMid = min(255, aWide + a(0.75 * f))
@@ -416,8 +475,9 @@ class VizPainter {
  */
 @Composable
 fun VizLayer(beat: Beat, position: () -> Double, playing: Boolean, set: Settings, palette: List<Color>,
-             motion: Float, modifier: Modifier = Modifier, onSwell: (Float) -> Unit = {}) {
+             motion: Float, modifier: Modifier = Modifier, song: String = "", onSwell: (Float) -> Unit = {}) {
     val painter = remember { VizPainter() }
+    DisposableEffect(painter) { onDispose { painter.stop() } }
     var frame by remember { mutableLongStateOf(0L) }
     val on = set.viz > 0f && Power.kept(set.batteryViz)
     LaunchedEffect(on, playing, set.vizMode) {
@@ -443,7 +503,36 @@ fun VizLayer(beat: Beat, position: () -> Double, playing: Boolean, set: Settings
         val vis = painter.mix * (1f - set.vizDim.coerceIn(0f, 1f))
         drawIntoCanvas {
             painter.paint(it.nativeCanvas, size.width, size.height, beat, position(), f, set.vizMode, palette,
-                          set.viz, vis, motion, set.beat > 0f)
+                          set.viz, vis, motion, set.beat > 0f, song)
+        }
+    }
+}
+
+/**
+ * Visualiser on cover: the halo or the NCS sphere on the square where the
+ * cover would be -- the desktop's `_paint_art_halo`.
+ */
+@Composable
+fun CoverViz(beat: Beat, position: () -> Double, playing: Boolean, set: Settings, palette: List<Color>,
+             motion: Float, song: String, modifier: Modifier = Modifier) {
+    val painter = remember { VizPainter() }
+    DisposableEffect(painter) { onDispose { painter.stop() } }
+    var frame by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(playing, set.artViz) {
+        var last = 0L
+        while (true) {
+            val now = androidx.compose.runtime.withFrameNanos { it }
+            if (last != 0L && now - last < (1e9 / Power.fps(set).coerceIn(15f, 120f)).toLong() - 2_000_000L) continue
+            last = now
+            frame = now
+            // Paused: it settles, then a look now and again finds a seek or a new song.
+            if (!playing) kotlinx.coroutines.delay(100)
+        }
+    }
+    Canvas(modifier) {
+        val f = frame
+        if (f != 0L) drawIntoCanvas {
+            painter.paintCover(it.nativeCanvas, min(size.width, size.height), beat, position(), f, set.artViz, palette, motion, set.beat > 0f, song)
         }
     }
 }

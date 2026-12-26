@@ -33,6 +33,7 @@ import lyrics.render.Line
 import lyrics.render.View
 import lyrics.syllables.Row
 import lyrics.syllables.activeIndices
+import lyrics.syllables.sounding
 import lyrics.syllables.ruby
 import lyrics.syllables.focusIndex
 
@@ -45,7 +46,7 @@ import lyrics.syllables.focusIndex
  * MUTABLE and the renderer is kept: a new renderer every frame would throw
  * away the column plan, which is the one thing worth keeping between frames.
  */
-private class ColumnView(
+internal class ColumnView(
     private val lead: Face,
     private val small: Face,
     private val romanFace: Face,
@@ -62,11 +63,11 @@ private class ColumnView(
     override var now: Double = 0.0
 
     /**
-     * The phone's "remove animations" is on: words stop lifting, swelling,
-     * spinning and floating. The fill still sweeps -- that is information,
+     * Reduce motion: words stop lifting and swelling, and lines move together
+     * -- the desktop's `STILL`. The fill still sweeps: that is information,
      * not decoration.
      */
-    var calm = false
+    override var calm = false
 
     override var lines: List<Line> = emptyList()
     override var lyricWidth: Float = 0f
@@ -89,16 +90,26 @@ private class ColumnView(
     override val glowScale get() = set.glow
     override val blurScale get() = if (Power.kept(set.batteryBlur)) set.blur else 0f
     override val edge get() = set.edge
-    override val lineDrop get() = set.lineDrop
+    override val lineDrop get() = if (calm) 0f else set.lineDrop
     override val lineSpacing get() = set.lineSpacing
     override val focus get() = set.focus
-    override val floatUp get() = if (calm) 0f else set.floatUp
-    override val spin get() = if (calm) 0f else set.spin
-    override val syllHold get() = set.syllHold
+    override val floatUp get() = set.floatUp
+    override val spin get() = set.spin
     override val wordGlow get() = set.wordGlow
     override val popLinger get() = set.popLinger
-    override val popGlow get() = if (calm) 0f else set.popGlow
+    override val popGlow get() = set.popGlow
+    override val zeroG get() = set.zeroG
+    override val clouds get() = set.clouds
+    override val offByOne get() = set.offByOne
+    override val searching get() = set.searching
+    override val peppers get() = set.peppers
+    override val jelly get() = set.jelly
+    override val periodic get() = set.periodic
+    override val creditsPin get() = set.creditsPin
+    override val creditsTop get() = set.creditsTop
     override val glowWhite get() = set.glowTint == "white"
+    override val scrollLead get() = set.scrollLead
+    override val scrollAtStart get() = set.scrollWhen == "next start"
     override val focusHeight get() = set.focusHeight
     override val hideGaps get() = set.hideGaps
     override val adlibsWithLine get() = set.adlibsWithLine
@@ -199,25 +210,8 @@ private class ColumnView(
      * moves those lines to the other side of the screen, which says "someone
      * else" only if you know to read it, and a different fill says it outright.
      */
-    override fun sungColor(line: Line): Int {
-        if (line.opposite && set.duetColor != "off") return duetTint()
-        return when (set.sungColor) {
-            "album tint", "auto" -> autoSung(palette).toArgb()
-            else -> 0xFFFFFFFF.toInt()
-        }
-    }
-
-    /**
-     * The second voice's colour: the album's NEXT hue, not its first.
-     *
-     * Taking the same one and shifting it would be the lead voice again at
-     * another brightness; the palette already holds a second colour that the
-     * cover actually has.
-     */
-    private fun duetTint(): Int {
-        val c = palette.getOrNull(1) ?: palette.firstOrNull() ?: FALLBACK_PALETTE[1]
-        return autoSung(listOf(c)).toArgb()
-    }
+    override fun sungColor(line: Line): Int =
+        sungOf(palette, set.sungColor, set.duetColor, line.opposite).toArgb()
 }
 
 /**
@@ -261,6 +255,38 @@ private fun pixBudget(context: android.content.Context): Long {
         as? android.app.ActivityManager ?: return 24L shl 20
     val mb = (am.memoryClass / 8).coerceAtLeast(24)
     return mb.toLong() shl 20
+}
+
+/**
+ * What the column last had up, to tell a new song from the same one's lyrics
+ * arriving again: a better source, a paired device's copy of them (Mild Connect;
+ * its times differ by a rounding on nearly every song), a video's clock. Started
+ * over for those, the page went back to the top and lit up again mid-song.
+ */
+internal class Up {
+    enum class Now { SAME, SONG, NEW }
+    private var id = ""
+    private var words: List<Triple<String, Boolean, String>> = emptyList()
+    private var lead = 0
+    private var flow: Any? = null
+
+    private fun wordsOf(rows: List<Row>) = rows.map { Triple(it.text, it.background, it.textRoman) }
+
+    /** The song [rows] are of: the one up where they say what is up, though [trackId] changed (a paired device finding its Spotify id). */
+    fun song(trackId: String, rows: List<Row>): String =
+        if (id.isNotEmpty() && id != trackId && words.isNotEmpty() && wordsOf(rows) == words) id else trackId
+
+    /** [rows] go up as [song]'s: what that is to the page. */
+    fun take(song: String, rows: List<Row>, lead: Int, flow: Any): Now {
+        val said = wordsOf(rows)
+        val now = when {
+            song.isEmpty() || song != id || flow !== this.flow -> Now.NEW
+            said == words && lead == this.lead -> Now.SAME
+            else -> Now.SONG
+        }
+        id = song; words = said; this.lead = lead; this.flow = flow
+        return now
+    }
 }
 
 private val KANA_HERE = Regex("[\\u3040-\\u309f\\u30a0-\\u30ff]")
@@ -348,7 +374,7 @@ private fun Row.isBreak(): Boolean = group < 0
  * drew it under the line whatever the reader had chosen.
  */
 private fun linesOf(rows: List<Row>, credits: List<String>,
-                    roman: String = "under", creditsTop: Boolean = false): List<Line> {
+                    roman: String = "under", creditsTop: Boolean = false, periodic: String = "off"): List<Line> {
     val out = mutableListOf<Line>()
     // Credits on top -- `credits_top` -- sit ahead of the first line, which
     // shifts every line one place; the column adds that back wherever it
@@ -375,15 +401,17 @@ private fun linesOf(rows: List<Row>, credits: List<String>,
         // "instead" swaps the reading in for the words themselves, so there
         // is nothing left to set a reading OVER and nothing to put under.
         val swap = roman == "instead" && r.sylsRoman.isNotEmpty()
-        val texts = (if (swap) r.sylsRoman else r.syls).map { it.text }
+        // The Periodic table troll spells the words in element symbols.
+        val words = lyrics.render.Periodic.pieces(if (swap) r.sylsRoman else r.syls, periodic)
+        val texts = words.map { it.text }
         val over = if (!swap && roman != "off" &&
                        texts.any { SCRIPTED_HERE.containsMatchIn(it) })
             runCatching { ruby(texts, japanese) }.getOrDefault(emptyList())
         else emptyList()
         out.add(Line(out.size, if (swap) r.textRoman.ifEmpty { r.text } else r.text,
                      r.background, r.opposite, r.start, r.end,
-                     if (swap) r.sylsRoman else r.syls,
-                     if (roman == "under") r.sylsRoman else emptyList(),
+                     words,
+                     if (roman == "under") lyrics.render.Periodic.pieces(r.sylsRoman, periodic) else emptyList(),
                      over, group = r.group))
     }
     if (!creditsTop && credits.isNotEmpty())
@@ -405,6 +433,8 @@ fun LyricColumn(
     onSeek: ((Double) -> Unit)? = null,
     onToggle: (() -> Unit)? = null,
     onLongPress: ((Int, String) -> Unit)? = null,
+    /** A double tap whose first tap had gone to a line ([onSeek]): back to where the song was, then as [onToggle]. */
+    onToggleBack: (() -> Unit)? = null,
     creditFaces: List<Pair<String, android.graphics.Bitmap>> = emptyList(),
     /** Each credit's links as (text, page), by credit: the names that open a profile. */
     creditLinks: List<List<Pair<String, String>>> = emptyList(),
@@ -416,6 +446,8 @@ fun LyricColumn(
      * text before the edge cuts it.
      */
     sideInset: androidx.compose.ui.unit.Dp = 16.dp,
+    /** A TV's remote stands on the words: a soft plate under the line it would move from, as the desktop's under a pointer. */
+    plate: Boolean = false,
 ) {
     val density = LocalDensity.current.density
     val mode = renderer ?: set.renderer
@@ -429,7 +461,12 @@ fun LyricColumn(
     // the height as well puts the same number of lines on the screen, which
     // is what "looks like the desktop" actually means here.
     val conf = LocalConfiguration.current
-    val wide = conf.screenWidthDp >= 600
+    // A phone on its side is as wide as a tablet and no larger: it takes the
+    // phone's rule on its short and long sides, so the type is the size it is
+    // upright. By width alone it fell to the desktop's floor, a quarter smaller.
+    val short = minOf(conf.screenWidthDp, conf.screenHeightDp)
+    val long = maxOf(conf.screenWidthDp, conf.screenHeightDp)
+    val wide = short >= 600
     // The phone's coefficients are the desktop's rule re-fitted to a hand:
     // an arm's length away on a 6" screen wants the type the desktop draws on
     // a monitor across a desk, which measured out at about five thirds of the
@@ -442,8 +479,7 @@ fun LyricColumn(
     // what readers had been setting by hand, and it keeps most lines on one
     // or two rows -- the same text size now means the same look.
     val dp = if (wide) (conf.screenWidthDp * 0.0255f).coerceIn(19f, 46f)
-             else minOf(conf.screenWidthDp * 0.0765f,
-                        conf.screenHeightDp * 0.0345f).coerceIn(22f, 42f)
+             else minOf(short * 0.0765f, long * 0.0345f).coerceIn(22f, 42f)
     // The scale in hand: the setting, until a pinch is under way.
     @Suppress("UNUSED_EXPRESSION") set.changed      // a size set elsewhere lays the column out again
     var pinched by remember(set.fontScale) { mutableStateOf(set.fontScale) }
@@ -461,7 +497,9 @@ fun LyricColumn(
     // down, because a `Paint` is built in a dozen places and every one of
     // them wants the same answer.
     Fonts.family = set.font
-    val view = remember(density, px, set.font) {
+    // A named font fetched in the background redraws the words in it when it arrives.
+    val fontCame = Fonts.arrived.intValue
+    val view = remember(density, px, set.font, fontCame) {
         // 1.0 / 0.66 for the background line is the desktop's own ratio; the
         // romanisation and the furigana take its 0.60 and 0.34 of the lyric
         // size, which is why these are not round numbers.
@@ -476,7 +514,7 @@ fun LyricColumn(
     DisposableEffect(view) {
         onDispose { view.pictures.clear(); view.halos.clear() }
     }
-    view.calm = remember(ctx) { reducedMotion(ctx) }
+    view.calm = calm(set)
     // A renderer is built once per mode and kept: they all cache a layout,
     // and `amll` keeps a spring per line whose whole point is where it was
     // last frame.
@@ -500,8 +538,8 @@ fun LyricColumn(
         withInterludes(mergeFlat(prepared(rows), set.mergeMs / 1000.0), set.interlude)
     }
     val lead = if (set.creditsTop && credits.isNotEmpty()) 1 else 0
-    val lines = remember(shown, credits, set.roman, set.creditsTop) {
-        linesOf(shown, credits, set.roman, set.creditsTop)
+    val lines = remember(shown, credits, set.roman, set.creditsTop, set.periodic) {
+        linesOf(shown, credits, set.roman, set.creditsTop, set.periodic)
     }
     var tick by remember { mutableStateOf(0) }
     // `view.focusIdx` is what the renderer publishes; the column is aimed at
@@ -513,21 +551,36 @@ fun LyricColumn(
     // Keyed on the column and the renderer as well as the lines: a new size
     // builds a new column, and a loop still stepping the OLD one left the new
     // one un-aimed and unlit -- the words vanished after a resize.
+    // The view's clock runs on through a new document: started over, a hold still counted on the old one.
+    val began = remember(view) { System.nanoTime() }
+    val up = remember(view) { Up() }
+    val song = up.song(trackId, shown)
     LaunchedEffect(shown, lead, view, flow) {
-        view.acts.clear()
-        view.scroll = 0f
-        // A new document is new pictures; the old ones are of other words.
-        view.pictures.clear()
-        val began = System.nanoTime()
+        val now = up.take(song, shown, lead, flow)
+        when (now) {
+            // The words already up, with other times: the page and what is lit stay as they are.
+            Up.Now.SAME -> {}
+            // Another copy of this song's words: the page changes where it stands.
+            Up.Now.SONG -> {
+                view.acts.clear()
+                for (i in sounding(shown, view.position)) view.acts[i + lead] = 1f
+                if (view.now >= view.heldUntil) view.snap = true
+            }
+            Up.Now.NEW -> { view.acts.clear(); view.scroll = 0f }
+        }
+        // A new document is new pictures; the old ones are of other words. The same words keep theirs:
+        // built again a few a frame, a line or two went missing meanwhile.
+        if (now != Up.Now.SAME) view.pictures.clear()
         var lastTick = 0L
         // When the song stood still last, and where: a paused song with
         // nothing in hand is a still picture, and redrawing a still picture
         // at the screen's rate was most of what the app cost while paused.
         var stillPos = Double.NaN
         var stillSince = 0L
-        // Nothing moving: no fling, no hold, no song going.
-        fun idleAt(t: Long) = t - stillSince > 1_500_000_000L && view.flingAt == 0f &&
-            view.browse < 0.01f && view.pinnedShift == 0f && !view.snap && view.now >= view.heldUntil
+        // Nothing moving: no fling, no hold, no song going, and none just sent elsewhere (a tapped line
+        // in a paused song waited up to a quarter second here).
+        fun idleAt(t: Long) = t - stillSince > 1_500_000_000L && view.position == stillPos && view.flingAt == 0f &&
+            view.browse < 0.01f && view.pinnedShift == 0f && !view.snap && view.now >= view.heldUntil && !flow.troll.moving(view)
         while (true) {
             // On the display's own frames: a timer of its own slept 16 ms on
             // top of the frame's work, ran under 60 and drifted against the
@@ -563,13 +616,14 @@ fun LyricColumn(
             fun decay(d: Float) = Math.pow(d.toDouble(), k.toDouble()).toFloat()
             view.now = (System.nanoTime() - began) / 1e9
             if (view.now >= view.heldUntil && view.flingAt == 0f) view.heldFocus = -1
-            val live = activeIndices(shown, view.position).map { it + lead }
+            val live = sounding(shown, view.position).map { it + lead }
             for (i in 0 until shown.size + lead) {
                 val cur = view.acts[i] ?: 0f
                 val goal = if (i in live) 1f else 0f
                 view.acts[i] = if (Math.abs(cur - goal) > 0.004f)
                     cur + (goal - cur) * ease(0.2f) else goal
             }
+            val lost = flow.troll.hunting(view, flow.scrolls || flow.hunts)
             // Aim the column so the focused line sits on the anchor. The
             // rectangles are in content space, so the offset wanted is simply
             // the focused line's top with the anchor taken back off.
@@ -612,17 +666,20 @@ fun LyricColumn(
                     view.scroll = r.top - view.anchor()
                     view.snap = false
                 }
+            } else if (lost) {
+                // Lost scrolling: off to look somewhere else in the song.
+                view.scroll += (flow.troll.search(view, view.scroll, flow.contentH) - view.scroll) * ease(0.55f)
             } else if (view.now >= view.heldUntil && view.synced) {
                 // Not for an unsynced page: nothing is being sung, so it stays
                 // where the reader left it rather than pulling back to the top.
-                (flow.lineRects.getOrNull(view.focusIdx) ?: flow.lineRects.firstOrNull())?.let { r ->
+                (flow.lineRects.getOrNull(flow.troll.aim(view, view.focusIdx)) ?: flow.lineRects.firstOrNull())?.let { r ->
                     val target = r.top - view.anchor()
                     view.scroll += (target - view.scroll) * ease(0.12f)
                 }
             }
             // `browse` is what tells the renderers to dim less while the
             // reader is looking around rather than listening.
-            val want = if (view.now < view.heldUntil) 1f else 0f
+            val want = if (view.now < view.heldUntil || lost) 1f else 0f
             view.browse += (want - view.browse) * ease(0.18f)
             tick++
         }
@@ -637,6 +694,8 @@ fun LyricColumn(
     val seekNow = androidx.compose.runtime.rememberUpdatedState(onSeek)
     val longNow = androidx.compose.runtime.rememberUpdatedState(onLongPress)
     val toggleNow = androidx.compose.runtime.rememberUpdatedState(onToggle)
+    val backNow = androidx.compose.runtime.rememberUpdatedState(onToggleBack)
+    val wentTo = remember(view) { booleanArrayOf(false) }        // the last tap went to a line
     view.resumeOnly = set.resumeButton
     // A new song starts at its own first line, with nothing held over from the last.
     LaunchedEffect(trackId) {
@@ -688,6 +747,7 @@ fun LyricColumn(
             // A credited name with a page opens it, as a click does on the
             // desktop's `credit_at`. A fingertip is wider than a pointer, so
             // the box the ink took is met halfway.
+            wentTo[0] = false
             val reach = 10f * view.density
             view.creditHot.firstOrNull { (box, _) ->
                 x >= box.left - reach && x <= box.right + reach && y >= box.top - reach && y <= box.bottom + reach
@@ -701,6 +761,7 @@ fun LyricColumn(
                 // ends, and the column follows the song to it straight away.
                 view.heldUntil = 0.0; view.flingAt = 0f; view.heldFocus = -1
                 waiting = false
+                wentTo[0] = seekNow.value != null
                 seekNow.value?.invoke(it)
             }
         },
@@ -709,7 +770,7 @@ fun LyricColumn(
             val i = flow.lineAt(x, y - view.pinnedShift, view.scroll, view.anchor()) { true }
             now.getOrNull(i)?.let { longNow.value?.invoke(it.i, it.text) }
         },
-        onDoubleTap = { toggleNow.value?.invoke() },
+        onDoubleTap = { (backNow.value?.takeIf { wentTo[0] } ?: toggleNow.value)?.invoke(); wentTo[0] = false },
         onPinch = { k ->
             // Held between a half and three times, which is the range the
             // desktop's own font steps cover. Kept in hand while the fingers
@@ -729,7 +790,7 @@ fun LyricColumn(
     // changes. The canvas is invisible to accessibility otherwise -- a lyrics
     // app that cannot be read aloud is a poor joke.
     val sayingNow = remember(shown, position.toInt()) {
-        val at = focusIndex(shown, position, set.scrollLead.toDouble())
+        val at = focusIndex(shown, position, set.scrollLead.toDouble(), view.scrollAtStart)
         shown.getOrNull(at)?.text?.takeIf { it.isNotBlank() } ?: ""
     }
     // A seek from anywhere (more than 2 s away) ends a Resume hold too.
@@ -737,6 +798,7 @@ fun LyricColumn(
     if (waiting && Math.abs(position - lastPos[0]) > 2.0) { view.heldUntil = 0.0; waiting = false }
     lastPos[0] = position
     if (waiting && !set.resumeButton) { view.heldUntil = 0.0; waiting = false }
+    val platePaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.argb(0x17, 255, 255, 255) } }
     androidx.compose.foundation.layout.Box(touch) {
     Canvas(modifier = Modifier.matchParentSize().clipToBounds().semantics {
         liveRegion = LiveRegionMode.Polite
@@ -775,24 +837,33 @@ fun LyricColumn(
             // The column aims where the song is ABOUT to be, by the reader's own
             // lead -- `focus_index` has taken it since the desktop had it, and
             // nothing here was passing it.
-            view.says = focusIndex(shown, position, set.scrollLead.toDouble()).let { if (it >= 0) it + lead else it }
-            view.trackId = trackId
+            view.says = focusIndex(shown, position, set.scrollLead.toDouble(), view.scrollAtStart).let { if (it >= 0) it + lead else it }
+            view.trackId = song
             // A dots line takes a slot in the column that the timeline does not
             // have, so the timeline's indices have to be carried across before
             // anything asks which line is lit.
-            view.sounding = activeIndices(shown, position).map { it + lead }
+            view.sounding = sounding(shown, position).map { it + lead }
             view.focusIdx = view.says
             val preview = pinched / set.fontScale.coerceAtLeast(0.01f)
             if (preview != 1f) {
                 c.save()
                 c.scale(preview, preview, 0f, view.anchor())
             }
+            if (plate) flow.lineRects.firstOrNull { it.i == view.focusIdx }?.let { r ->
+                val top = r.top - view.scroll + (if (!flow.scrolls) view.pinnedShift else 0f)
+                val pad = r.h * 0.2f; val round = 14f * view.density
+                c.drawRoundRect((r.lo - round).coerceAtLeast(0f), top - pad, r.hi + round, top + r.h + pad, round, round, platePaint)
+            }
             if (!flow.scrolls && view.pinnedShift != 0f) {
                 c.save()
                 c.translate(0f, view.pinnedShift)
                 flow.paint(c, inset, size.width - 2 * inset, size.height.toInt(), position)
+                flow.troll.peppers(c, view, flow.lineRects, size.height.toInt())
                 c.restore()
-            } else flow.paint(c, inset, size.width - 2 * inset, size.height.toInt(), position)
+            } else {
+                flow.paint(c, inset, size.width - 2 * inset, size.height.toInt(), position)
+                flow.troll.peppers(c, view, flow.lineRects, size.height.toInt())
+            }
             // The links were placed through whatever the frame had moved the
             // canvas by; a tap comes in the canvas's own terms.
             if (view.creditHot.isNotEmpty()) {
@@ -829,6 +900,25 @@ private fun ResumePill(modifier: Modifier, onClick: () -> Unit) {
 
 /** Logged once: a renderer failing every frame would flood the log. */
 private var paintFailed = false
+
+/** Whether to move less: Reduce motion as set, and on "auto" the phone's own setting, followed as it changes. */
+@Composable
+fun calm(set: Settings): Boolean {
+    @Suppress("UNUSED_EXPRESSION") set.changed
+    val ctx = LocalContext.current
+    var asked by remember(ctx) { mutableStateOf(reducedMotion(ctx)) }
+    DisposableEffect(ctx) {
+        val eye = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { asked = reducedMotion(ctx) }
+        }
+        runCatching {
+            ctx.contentResolver.registerContentObserver(android.provider.Settings.Global.getUriFor(
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE), false, eye)
+        }
+        onDispose { runCatching { ctx.contentResolver.unregisterContentObserver(eye) } }
+    }
+    return when (set.reduceMotion) { "on" -> true; "off" -> false; else -> asked }
+}
 
 /** Whether the reader has asked the phone for less motion (animator scale 0). */
 fun reducedMotion(ctx: android.content.Context): Boolean = runCatching {

@@ -1,5 +1,6 @@
 package lyrics.app
 
+import lyrics.document.writeWhole
 import android.content.Context
 import android.util.Log
 import kotlinx.serialization.json.*
@@ -122,7 +123,7 @@ object YtTime {
         }
         runCatching {
             file.parentFile?.mkdirs()
-            file.writeText(buildJsonObject {
+            file.writeWhole(buildJsonObject {
                 put("at", System.currentTimeMillis() / 1000)
                 put("uploaded", got["uploaded"].orEmpty()); put("auto", got["auto"].orEmpty())
             }.toString())

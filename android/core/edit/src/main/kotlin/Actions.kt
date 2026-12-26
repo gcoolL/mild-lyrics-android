@@ -44,9 +44,9 @@ object Actions {
     /** Null when [name] can run now; otherwise the reason it cannot. */
     fun why(name: String, s: State): String? = when {
         name.startsWith("rate_") && !s.hasAudio -> "speed needs the song's audio open"
-        name.startsWith("drag_") && s.mode != "drag" -> "drag sync only — switch the mode to Drag sync"
-        name.startsWith("sync_") && !s.hasAudio -> "nothing to time against — open the audio first"
-        name.startsWith("sync_") && !s.hasCursor -> "nothing to time — tap a word first"
+        name.startsWith("drag_") && s.mode != "drag" -> "switch to Drag sync first"
+        name.startsWith("sync_") && !s.hasAudio -> "open the audio first"
+        name.startsWith("sync_") && !s.hasCursor -> "tap a word first"
         name.startsWith("nudge_") && !s.hasCursor -> "tap a word first"
         name == "merge_lines" && s.selectedLines < 2 -> "select two lines or more"
         else -> null

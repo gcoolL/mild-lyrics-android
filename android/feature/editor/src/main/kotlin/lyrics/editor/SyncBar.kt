@@ -38,9 +38,10 @@ import lyrics.edit.Bar
  * cursor -- so every time the finger crosses into a new slice the phone ticks.
  * That tick is the feedback a mouse user gets free from watching the pointer.
  * A second finger cancels the pass, as Escape does on the desktop.
+ * [low], on a phone on its side: smaller slices, so a long row is seen whole.
  */
 @Composable
-fun SyncBar(state: EditorState, transport: Transport, modifier: Modifier = Modifier) {
+fun SyncBar(state: EditorState, transport: Transport, modifier: Modifier = Modifier, low: Boolean = false) {
     val row = state.armed
     val g = row?.let { state.doc.group(it.first, it.second) }
     val syls = g?.syls.orEmpty()
@@ -52,10 +53,10 @@ fun SyncBar(state: EditorState, transport: Transport, modifier: Modifier = Modif
 
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val widthPx = with(density) { maxWidth.toPx() }
-        val bar = remember(syls.size, widthPx) {
+        val bar = remember(syls.size, widthPx, low) {
             with(density) {
                 Bar(width = widthPx.toDouble(), pad = 12.dp.toPx().toDouble(), gap = 4.dp.toPx().toDouble(),
-                    cellH = 52.dp.toPx().toDouble(), cell = 64.dp.toPx().toDouble(),
+                    cellH = (if (low) 40.dp else 52.dp).toPx().toDouble(), cell = (if (low) 56.dp else 64.dp).toPx().toDouble(),
                     minCell = 48.dp.toPx().toDouble(), top = 8.dp.toPx().toDouble()).layout(syls.size)
             }
         }
@@ -68,7 +69,7 @@ fun SyncBar(state: EditorState, transport: Transport, modifier: Modifier = Modif
         Canvas(
             Modifier
                 .fillMaxWidth()
-                .height(heightDp.coerceAtLeast(76.dp))
+                .height(heightDp.coerceAtLeast(if (low) 56.dp else 76.dp))
                 .semantics { contentDescription = "Drag sync bar: draw a finger across the syllables as they are sung" }
                 .pointerInput(syls.size, row) {
                     if (row == null || syls.isEmpty()) return@pointerInput
@@ -76,7 +77,7 @@ fun SyncBar(state: EditorState, transport: Transport, modifier: Modifier = Modif
                         val down = awaitFirstDown()
                         val k0 = bar.cellAt(down.position.x.toDouble(), down.position.y.toDouble()) ?: return@awaitEachGesture
                         if (!transport.live) {
-                            state.said = "nothing to drag against — start the song first"
+                            state.said = "start the song first, then drag"
                             return@awaitEachGesture
                         }
                         state.sweepBegin(k0, transport)
@@ -117,7 +118,7 @@ fun SyncBar(state: EditorState, transport: Transport, modifier: Modifier = Modif
                     Size(cell.width.toFloat(), cell.height.toFloat()), CornerRadius(10.dp.toPx()))
                 val text = measurer.measure(s.text, TextStyle(
                     color = if (on) onAccent else inkText,
-                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                    fontSize = if (low) 13.5.sp else 15.sp, fontWeight = FontWeight.SemiBold),
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     constraints = Constraints(maxWidth = (cell.width - 8.dp.toPx()).toInt().coerceAtLeast(1)))
                 drawText(text, topLeft = Offset(

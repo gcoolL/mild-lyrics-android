@@ -83,6 +83,8 @@ object Review {
         val out = mutableListOf<Mark>()
         val its = items(payload(body))
         var prevStart: Double? = null
+        val tag = payload(body).let { (it?.get("LanguageISO2") ?: it?.get("Language")) as? JsonPrimitive }?.contentOrNull
+        val lang = lyrics.document.languageOf(tag, its.take(80).joinToString(" ") { lyrics.document.lineText(it) })
         for ((i, it) in its.withIndex()) {
             val lead = it["Lead"] as? JsonObject
             val groups = listOfNotNull(lead) + (it["Background"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
@@ -100,7 +102,7 @@ object Review {
                 hyphens(out, i, chips)
                 // A word already marked for its hyphen is not raised twice.
                 val hyphened = out.subList(before, out.size).mapNotNull { it.at }.toSet()
-                splits(out, i, chips, hyphened)
+                splits(out, i, chips, hyphened, lang)
             }
             if (lead != null) {
                 val own = (it["Text"] as? JsonPrimitive)?.contentOrNull
@@ -248,7 +250,7 @@ object Review {
     }
 
     /** The document's own seams inside each word, against the sung rule. */
-    private fun splits(out: MutableList<Mark>, i: Int, chips: List<Chip>, skip: Set<Double>) {
+    private fun splits(out: MutableList<Mark>, i: Int, chips: List<Chip>, skip: Set<Double>, lang: String) {
         var first = 0
         for ((k, c) in chips.withIndex()) {
             if (c.part && k < chips.size - 1) continue
@@ -262,7 +264,7 @@ object Review {
             val pieces = word.map { lyrics.document.unzwsp(it.text).trim() }
             if (initialism(core, pieces)) continue
             val shown = pieces.joinToString("|")
-            val sung = lyrics.document.syllabify(text)
+            val sung = lyrics.document.sungSplit(text, lang)
             if (sung.joinToString("") != text) continue
             val right = sung.joinToString("|") { it.trim() }
             val mine = cutsOf(word.map { it.text })

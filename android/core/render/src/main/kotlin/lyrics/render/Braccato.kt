@@ -148,7 +148,14 @@ class Braccato(private val v: View) : Renderer() {
     }
 
     private data class Lay(val rows: List<List<Stamped>>, val face: Face, val h: Float, val pitch: Float,
-                           val roman: List<List<Stamped>>, val romanFace: Face?)
+                           val roman: List<List<Stamped>>, val romanFace: Face?, val reads: Reads? = null
+    ) {
+        /** Where each row of words starts, its readings' room included, and after the last one the end of them all. */
+        val tops = FloatArray(rows.size + 1).also { for (r in rows.indices) it[r + 1] = it[r] + pitch + (reads?.band(r) ?: 0f) }
+
+        /** Where row [r]'s text starts: under its readings, unless they go under it. */
+        fun text(r: Int): Float = tops[r.coerceIn(0, rows.size)] + (reads?.lead(r) ?: 0f)
+    }
 
     private var key: Any? = null
     private val lays = HashMap<Int, Lay>()
@@ -164,7 +171,7 @@ class Braccato(private val v: View) : Renderer() {
 
     private fun rebase() {
         val k = listOf(System.identityHashCode(v.lines), v.lines.size, v.lyricWidth.toInt(),
-            v.face(false).paint.textSize, v.align, v.lineSpacing)
+            v.face(false).paint.textSize, v.align, v.lineSpacing, v.periodic, v.rubyFace(false) != null)
         if (k != key) { key = k; lays.clear(); parts.clear(); top = null; anims.clear(); committed = emptyList(); lastPos = null }
     }
 
@@ -183,10 +190,11 @@ class Braccato(private val v: View) : Renderer() {
         val inner = max(1f, width - 2 * SIDE_PAD * em())
         val rows = stampRows(wrapShape(ln.syls, face, inner, alignOf(ln)), ln.syls)
         val rface = if (ln.roman.isNotEmpty()) v.romanFace(ln.background) else null
-        val rrows = if (rface == null) emptyList() else stampRows(wrapShape(ln.roman, rface, inner, alignOf(ln)), ln.roman)
-        var h = rows.size * pitch
+        val rrows = if (rface == null) emptyList() else stampRows(wrapShape(ln.roman, rface, inner, romanAlign(ln.syls, alignOf(ln))), ln.roman)
+        val reads = readsFor(v, ln, rows, face, face.paint.textSize)
+        var h = rows.size * pitch + rows.indices.sumOf { (reads?.band(it) ?: 0f).toDouble() }.toFloat()
         if (rface != null) h += pitch * 0.1f + rrows.size * rface.height() * 1.04f + em() * 0.2f
-        Lay(rows, face, h, pitch, rrows, rface)
+        Lay(rows, face, h, pitch, rrows, rface, reads)
     }
 
     /** Whether a line has only its own timing (Braccato's zero-length words). */
@@ -320,6 +328,7 @@ class Braccato(private val v: View) : Renderer() {
     }
 
     private fun boxScale(b: Box, pos: Double): Float {
+        if (v.calm) return 1f
         val t = b.t ?: return SCALE
         if (pos < t) return SCALE
         val span = 1f - SCALE
@@ -327,12 +336,17 @@ class Braccato(private val v: View) : Renderer() {
                else 1f - span * EASE(min(1.0, (pos - b.end) / SCALE_DUR)).toFloat()
     }
 
+    override val hunts = true
+
+    /** The line the column was last aimed at (Off by one's own, when it is on). */
+    private var aimedAt = -1
+
     // ---- the scroll ---------------------------------------------------------
     private fun focused(boxes: List<Box>, st: Double): List<Box> {
         val timed = boxes.filter { it.t != null && it.kind != 'c' }
         return timed.filterIndexed { k, b ->
             val nxt = timed.getOrNull(k + 1)?.t ?: Double.POSITIVE_INFINITY
-            st >= b.t!! - EARLY_SCROLL && (st < nxt || st < b.t!! + b.d)
+            st >= b.t!! - EARLY_SCROLL && (st < nxt || (!v.scrollAtStart && st < b.t!! + b.d))
         }
     }
 
@@ -356,7 +370,7 @@ class Braccato(private val v: View) : Renderer() {
         val lead = boxes[leadI]
         val steps = listOf(leadI - 1, leadI + 1).filter { it in boxes.indices }.map { abs(lead.y - boxes[it].y) }
         val step = steps.minOrNull() ?: lead.h
-        val stagger = if (continues) 1.0 else min(1.0, step / max(1e-6f, abs(delta)).toDouble())
+        val stagger = if (v.calm) 0.0 else if (continues) 1.0 else min(1.0, step / max(1e-6f, abs(delta)).toDouble())
         val lo = min(frm, to); val hi = max(frm, to) + h
         val activeMs = 750 + ln(2.0) * 80 + 20
         for ((j, b) in boxes.withIndex()) {
@@ -385,7 +399,7 @@ class Braccato(private val v: View) : Renderer() {
     }
 
     private fun scroll(boxes: List<Box>, pos: Double, h: Int, now: Double): Int? {
-        val st = pos + SCROLL_AHEAD
+        val st = pos + v.scrollLead
         val last = lastPos; lastPos = pos
         val jumped = last != null && (abs(pos - last) > DRASTIC || (!v.playing && pos != last))
         val foc = focused(boxes, st)
@@ -396,11 +410,17 @@ class Braccato(private val v: View) : Renderer() {
         // Nothing is committed meanwhile, so letting go is one glide to the
         // line being sung.
         if (v.held >= 0 && top != null) return leadI
-        val fresh = foc.any { it.t != null && st >= it.t!! && it.members[0] !in committed }
-        if (top == null) { top = target(followed, st, h); committed = followed.map { it.members[0] }; return leadI }
+        // Off by one aims at the neighbour's box; a roll (or back) is a move of its own.
+        val lead = followed.last().members[0]
+        val off = troll.aim(v, lead)
+        val aimed = if (off == lead) followed else boxes.firstOrNull { off in it.members }?.let { listOf(it) } ?: followed
+        val fresh = foc.any { it.t != null && st >= it.t!! && it.members[0] !in committed } ||
+            v.offByOne > 0f && aimed[0].members[0] != aimedAt
+        aimedAt = aimed[0].members[0]
+        if (top == null) { top = target(aimed, st, h); committed = followed.map { it.members[0] }; return leadI }
         if (!(jumped || fresh)) return leadI
         committed = followed.map { it.members[0] }
-        val to = target(followed, st, h)
+        val to = target(aimed, st, h)
         if (abs(to - top!!) > DEADBAND) {
             if (jumped) anims.clear() else startScroll(boxes, leadI, top!!, to, h, now, true)
             top = to
@@ -420,9 +440,10 @@ class Braccato(private val v: View) : Renderer() {
         val now = v.now
         val pos = at
         val all = lines.indices.map { lay(it, width) }
-        val (boxes, _) = boxes(all, height, pos)
+        val (boxes, tall) = boxes(all, height, pos)
         scroll(boxes, pos, height, now)
-        val t0 = top ?: 0f
+        val here = top ?: 0f
+        val t0 = here + troll.shift(v, here + height * v.focusHeight, -height * 0.25f, max(height * 0.25f, tall - height * 0.30f))
         val ox = x0 + SIDE_PAD * em()
         val lastEnd = boxes.mapNotNull { b -> b.t?.let { it + b.d } }.maxOrNull()
         for ((j, b) in boxes.withIndex()) {
@@ -433,10 +454,12 @@ class Braccato(private val v: View) : Renderer() {
                 markAt(i, y0, max(1f, y1 - y0), x0, x0 + width)
             }
             val seen = gy + v.pinnedShift
-            if (seen > height + 40 || seen + b.h < -40) continue
+            val held = b.kind == 'c' && v.creditsPin
+            if (!held && (seen > height + 40 || seen + b.h < -40)) continue
             if (b.kind == 'c') {
                 val lit = lastEnd != null && pos + SCROLL_AHEAD >= lastEnd
-                credits(c, lines[b.members[0]], x0, gy + b.tops[0], width, if (lit) 0.85f else 0.2f)
+                val y = pinCredits(v, gy + b.tops[0], all[b.members[0]].h, height)
+                credits(c, lines[b.members[0]], x0, y, width, if (lit) 0.85f else 0.2f)
                 continue
             }
             val sc = boxScale(b, pos)
@@ -458,7 +481,7 @@ class Braccato(private val v: View) : Renderer() {
 
     private fun baseline(lay: Lay, top: Float, row: Int): Float {
         val fm = lay.face
-        return top + row * lay.pitch + (lay.pitch - fm.height()) / 2 + fm.ascent()
+        return top + lay.text(row) + (lay.pitch - fm.height()) / 2 + fm.ascent()
     }
 
     private fun stillLine(c: Canvas, ln: Line, lay: Lay, ox: Float, top: Float) {
@@ -469,6 +492,7 @@ class Braccato(private val v: View) : Renderer() {
             val y = baseline(lay, top, r)
             for (f in row) if (f.text.isNotBlank()) c.drawText(f.text, ox + f.x, y, paint)
         }
+        reads(c, lay, ox, top, if (ln.background) BG_INACTIVE else INACTIVE, 0f, 0, 0.0)
         roman(c, lay, ox, top)
     }
 
@@ -487,7 +511,7 @@ class Braccato(private val v: View) : Renderer() {
             val g = gs[p.group]
             val base = baseline(lay, top, p.row)
             val bx = ox + p.x
-            val cy = top + p.row * lay.pitch + lay.pitch / 2
+            val cy = top + lay.text(p.row) + lay.pitch / 2
             val (shift, sx) = if (moving) wobbleAt(g, pos) else (0f to 1f)
             c.save()
             if (sx != 1f || shift != 0f) {
@@ -507,7 +531,30 @@ class Braccato(private val v: View) : Renderer() {
             c.restore()
         }
         paint.shader = null
+        reads(c, lay, ox, top, alpha, if (gone != null && gone >= FADE_OUT) 0f else fade, sung, pos)
         roman(c, lay, ox, top)
+    }
+
+    /** The readings over (or under) each row: at rest at [alpha], and in the [sung] colour as far as each has been sung. */
+    private fun reads(c: Canvas, lay: Lay, ox: Float, top: Float, alpha: Float, lit: Float, sung: Int, pos: Double) {
+        val rd = lay.reads ?: return
+        val pt = rd.face.paint
+        for (r in lay.rows.indices) rd.each(r, ox, baseline(lay, top, r), lay.face) { m, x, y, w ->
+            pt.shader = null
+            pt.color = 0xFFFFFFFF.toInt(); pt.alpha = (255 * alpha).toInt()
+            c.drawText(m.text, x, y, pt)
+            val s = m.start
+            val e = m.end
+            if (lit > 0.004f && s != null && e != null && pos > s) {
+                val frac = if (pos >= e) 1f else ((pos - s) / max(1e-6, e - s)).toFloat()
+                val g = -0.2f + 1.2f * frac
+                pt.color = 0xFF000000.toInt()
+                if (frac < 1f) pt.shader = edge(x + w * g, x + w * (g + 0.1f) + 0.5f, sung, lit)
+                else pt.color = (sung and 0x00FFFFFF) or ((255 * lit.coerceIn(0f, 1f)).toInt() shl 24)
+                c.drawText(m.text, x, y, pt)
+                pt.shader = null
+            }
+        }
     }
 
     private fun drawPart(c: Canvas, p: Part, looks: List<Pair<Float, Float>>?, bx: Float, base: Float, cy: Float, em: Float, pt: Paint) {
@@ -588,7 +635,7 @@ class Braccato(private val v: View) : Renderer() {
         val sigma = r / 2f
         val maskR = max(0.5f, (sigma - 0.5f) / 0.57735f)
         val pad = maskR * 2.5f
-        val ink = if (v.glowWhite) 0xFFFFFFFF.toInt() else sung
+        val ink = glowInk(v, sung)
         glowPaint.set(fm.paint); glowPaint.shader = null
         glowPaint.color = (ink and 0x00FFFFFF) or ((255 * alpha).toInt() shl 24)
         glowPaint.maskFilter = BlurMaskFilter(maskR, BlurMaskFilter.Blur.NORMAL)
@@ -613,7 +660,7 @@ class Braccato(private val v: View) : Renderer() {
         val rf = lay.romanFace ?: return
         if (lay.roman.isEmpty()) return
         val em = em()
-        val y0 = top + lay.rows.size * lay.pitch + lay.pitch * 0.1f
+        val y0 = top + lay.tops.last() + lay.pitch * 0.1f
         val h = lay.roman.size * rf.height() * 1.04f
         val xs = lay.roman.flatten()
         if (xs.isNotEmpty()) {

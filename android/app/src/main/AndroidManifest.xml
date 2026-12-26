@@ -21,14 +21,24 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- The updater: new releases from GitHub, installed through PackageInstaller. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Downloads: songs saved to Music/Mild Lyrics, going on while the app is not open. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+
+    <!-- An Android TV has neither of what a phone app is taken to need. -->
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
     <application
         android:name=".App"
         android:label="Mild Lyrics"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
+        android:banner="@drawable/tv_banner"
         android:supportsRtl="true"
         android:theme="@style/Theme.MildLyrics">
         <meta-data android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
@@ -43,9 +53,11 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <!-- A TV's home screen lists only what has this. -->
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
             <!--
-              A TTML or LRC arriving from anywhere — shared from a chat, opened
+              A lyric file arriving from anywhere — shared from a chat, opened
               from a file manager — is filed on this phone under the song it
               names, and becomes the "This phone" source for that song.
             -->
@@ -56,6 +68,8 @@
                 <data android:mimeType="application/xml" />
                 <data android:mimeType="text/xml" />
                 <data android:mimeType="text/plain" />
+                <data android:mimeType="text/x-ssa" />
+                <data android:mimeType="application/x-subrip" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
             <!--
@@ -96,6 +110,12 @@
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.ttml" />
                 <data android:pathPattern=".*\\.lrc" />
+                <data android:pathPattern=".*\\.krc" />
+                <data android:pathPattern=".*\\.qrc" />
+                <data android:pathPattern=".*\\.yrc" />
+                <data android:pathPattern=".*\\.lys" />
+                <data android:pathPattern=".*\\.ass" />
+                <data android:pathPattern=".*\\.srt" />
             </intent-filter>
         </activity>
         <activity
@@ -117,6 +137,21 @@
 
         <!-- PackageInstaller's answers for the updater. -->
         <receiver android:name=".UpdateReceiver" android:exported="false" />
+
+        <!-- The song another paired device plays, in the phone's media controls (ConnectControls). -->
+        <service
+            android:name=".ConnectControls"
+            android:foregroundServiceType="mediaPlayback"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".DownloadService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
 
         <service
             android:name=".LyricsTile"

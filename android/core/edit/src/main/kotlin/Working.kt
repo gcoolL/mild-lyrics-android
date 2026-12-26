@@ -16,12 +16,12 @@ import lyrics.document.Syl
  * stays immutable: [Ops] takes a [Doc] and hands one back.
  */
 class WSyl(var text: String, var start: Double? = null, var end: Double? = null,
-           var part: Boolean = false) {
+           var part: Boolean = false, var roman: String = "") {
     val timed: Boolean get() = start != null
-    fun copy() = WSyl(text, start, end, part)
+    fun copy() = WSyl(text, start, end, part, roman)
 }
 
-class WGroup(syls: List<WSyl> = emptyList(), var leadIn: Boolean = false) {
+class WGroup(syls: List<WSyl> = emptyList(), var leadIn: Boolean = false, var roman: String = "") {
     var syls: MutableList<WSyl> = syls.toMutableList()
 
     fun text(): String {
@@ -47,8 +47,14 @@ class WGroup(syls: List<WSyl> = emptyList(), var leadIn: Boolean = false) {
         return out
     }
 
+    /** How the whole group is read: its own per-line reading, else its syllables' joined the way the words are. */
+    fun readAs(): String = roman.trim().ifEmpty {
+        if (syls.none { it.roman.isNotBlank() }) ""
+        else lyrics.document.joinReadings(syls.map { it.text }, syls.map { it.roman }, syls.map { it.part })
+    }
+
     fun wordText(w: List<Int>): String = w.joinToString("") { syls[it].text }
-    fun deep() = WGroup(syls.map { it.copy() }, leadIn)
+    fun deep() = WGroup(syls.map { it.copy() }, leadIn, roman)
 }
 
 class WLine(var lead: WGroup = WGroup(), bg: List<WGroup> = emptyList(),
@@ -85,10 +91,10 @@ fun Doc.working() = WDoc(lines.map { ln ->
     WLine(ln.lead.working(), ln.bg.map { it.working() }, ln.agent, ln.start, ln.end)
 }, meta)
 
-private fun Group.working() = WGroup(syls.map { WSyl(it.text, it.start, it.end, it.part) }, leadIn)
+private fun Group.working() = WGroup(syls.map { WSyl(it.text, it.start, it.end, it.part, it.roman) }, leadIn, roman)
 
 fun WDoc.frozen() = Doc(lines.map { ln ->
     Line(ln.lead.frozen(), ln.bg.map { it.frozen() }, ln.agent, ln.start, ln.end)
 }, meta)
 
-private fun WGroup.frozen() = Group(syls.map { Syl(it.text, it.start, it.end, it.part) }, leadIn)
+private fun WGroup.frozen() = Group(syls.map { Syl(it.text, it.start, it.end, it.part, it.roman) }, leadIn, roman)

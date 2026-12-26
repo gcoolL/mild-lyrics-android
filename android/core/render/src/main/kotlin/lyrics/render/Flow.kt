@@ -40,7 +40,7 @@ open class Flow(protected val v: View) : Renderer() {
      * worked out once for the line rather than per fragment because both the
      * un-sung layer and the fill over it have to read the same one.
      */
-    protected open fun emphPlan(rows: List<List<Stamped>>, pos: Double,
+    internal open fun emphPlan(rows: List<List<Stamped>>, pos: Double,
                                 fm: Face, fade: Float = 1f): Map<Pair<Int, Int>, Emph> = emptyMap()
 
     override val name = "flow"
@@ -55,7 +55,7 @@ open class Flow(protected val v: View) : Renderer() {
 
     /** The held-word halo, as the AMLL column sizes it on the desktop. */
     private val EMPH_HALO_SIZE = 2.0f
-    private val EMPH_HALO_SCALE = 0.4f
+    internal val EMPH_HALO_SCALE = 0.4f
 
     /** The most the depth blur ever reaches. */
     private val maxBlur = 9.0f
@@ -76,12 +76,25 @@ open class Flow(protected val v: View) : Renderer() {
         val rows: List<List<Stamped>>, val face: Face,
         val roman: List<List<Stamped>>, val romanFace: Face?,
         /** Per row, the readings set over it: (centre x, text, start, end). */
-        val ruby: List<List<Set>>, val rubyFace: Face?, val rubyH: Float,
-    )
+        val ruby: List<List<Reading>>, val rubyFace: Face?, val rubyH: Float,
+        /** Whether the readings stand "over" their row, "under" it, or at each symbol's "corner". */
+        val place: String = "over",
+        /** The same for the romanisation's rows (the Periodic table troll's own). */
+        val romanRuby: List<List<Reading>> = emptyList(), val romanRubyFace: Face? = null, val romanBand: Float = 0f,
+    ) {
+        /** How far a row's text sits below its top: the readings' band, unless that goes under the row. */
+        val lead: Float get() = if (place == "under") 0f else rubyH
+        val romanLead: Float get() = if (place == "under") 0f else romanBand
 
-    /** One reading, placed over the characters it belongs to. */
-    internal data class Set(val cx: Float, val text: String,
-                            val start: Double?, val end: Double?)
+        /** This line as the troll painters take it. */
+        fun sheet(): Sheet {
+            val first = lead + face.ascent()
+            val pitch = face.height() * 1.06f + rubyH
+            return Sheet(rows, face, first, pitch, roman, romanFace,
+                         rows.size * pitch + face.height() * 0.10f + (romanFace?.ascent() ?: 0f) + romanLead,
+                         (romanFace?.height() ?: 0f) * 1.04f + romanBand)
+        }
+    }
 
     internal data class Plan(val lines: List<Placed>, val total: Float)
 
@@ -99,7 +112,7 @@ open class Flow(protected val v: View) : Renderer() {
         // renderer holds it, so it has to notice the document changing by
         // itself. Leaving them out drew the previous song's words under the
         // new song's header, which is exactly how it was found.
-        val key = listOf("flow", System.identityHashCode(v.lines), v.lines.size,
+        val key = listOf("flow", System.identityHashCode(v.lines), v.lines.size, v.periodic,
                          width.toInt(), v.align, v.lineSpacing,
                          v.face(false).paint.textSize, v.face(true).paint.textSize)
         if (key == planKey) planned?.let { return it }
@@ -121,26 +134,32 @@ open class Flow(protected val v: View) : Renderer() {
             val rows = stampRows(shape, ln.syls)
             val rfm = if (ln.roman.isEmpty()) null else v.romanFace(ln.background)
             val rrows = if (rfm == null) emptyList()
-                        else stampRows(wrapShape(ln.roman, rfm, width, alignOf(ln)),
+                        else stampRows(wrapShape(ln.roman, rfm, width, romanAlign(ln.syls, alignOf(ln))),
                                        ln.roman)
             // Where each reading sits: over the middle of the characters it
             // reads, which is a slice of the fragment they landed in.
-            val rufm = if (ln.ruby.isEmpty()) null else v.rubyFace(ln.background)
-            val ruby = if (rufm == null) emptyList() else setsOver(rows, ln, fm)
+            // Under the Periodic table troll, the elements' numbers instead.
+            val table = readsOf(v, rows, fm, v.lyricPx * if (ln.background) 0.26f else 0.34f)
+            val rufm = table?.second ?: if (ln.ruby.isEmpty()) null else v.rubyFace(ln.background)
+            val ruby = table?.first ?: if (rufm == null) emptyList() else setsOver(rows, ln, fm, rufm)
             val ruh = if (rufm == null || ruby.all { it.isEmpty() }) 0f
                       else rufm.height() * 1.0f
+            val place = if (table == null) "over" else if (v.periodic == "top right") "corner" else "under"
+            val rtable = rfm?.let { readsOf(v, rrows, it, v.lyricPx * if (ln.background) 0.20f else 0.26f) }
+            val rruh = rtable?.second?.height() ?: 0f
             val h = rows.size * (fm.height() * 1.06f + ruh) +
-                (if (rfm != null) rrows.size * rfm.height() * 1.04f + fm.height() * 0.10f
+                (if (rfm != null) rrows.size * (rfm.height() * 1.04f + rruh) + fm.height() * 0.10f
                  else 0f)
             val ox = lineOx(ln, fm, 0f)
             val grab = fm.height() * 0.45f
             val ink = rows.filter { it.isNotEmpty() }
-                .map { it.first().x to (it.last().x + it.last().w) }
+                .map { r -> r.minOf { it.x } to r.maxOf { it.x + it.w } }
             val lo = if (ink.isEmpty()) ox else ox + ink.minOf { it.first } - grab
             val hi = if (ink.isEmpty()) ox else ox + ink.maxOf { it.second } + grab
             val nextBg = i + 1 < n && v.lines[i + 1].background
             val gap = fm.height() * (if (ln.background || nextBg) 0.16f else 0.42f)
-            out.add(Placed(off, h, lo, hi, rows, fm, rrows, rfm, ruby, rufm, ruh))
+            out.add(Placed(off, h, lo, hi, rows, fm, rrows, rfm, ruby, rufm, ruh, place,
+                           rtable?.first ?: emptyList(), rtable?.second, rruh))
             off += h + gap * v.lineSpacing
         }
         val made = Plan(out, off)
@@ -150,55 +169,10 @@ open class Flow(protected val v: View) : Renderer() {
     }
 
     /**
-     * The readings to set over one wrapped row.
-     *
-     * A reading belongs to a run of CHARACTERS inside a syllable, and the
-     * wrapper works in fragments -- so each reading is placed over the middle
-     * of its own slice of the fragment it landed in, measured rather than
-     * guessed, because a proportional face does not put the third character of
-     * a word a third of the way along it.
-     */
-    private fun setsOver(rows: List<List<Stamped>>, ln: Line, fm: Face):
-            List<List<Set>> {
-        val out = mutableListOf<List<Set>>()
-        // The fragments map back onto the syllables they were cut from, and
-        // the readings are keyed by syllable -- so the walk runs over the
-        // whole LINE, not over each row from the beginning again. Restarted
-        // per row it handed the second row of a wrapped line the first row's
-        // readings, which is how a reading for 見惚 turned up a second time
-        // over するような.
-        var syl = 0
-        var seen = 0
-        var at = 0
-        for (row in rows) {
-            val mine = mutableListOf<Set>()
-            for (f in row) {
-                while (syl < ln.syls.size && seen + ln.syls[syl].text.length <= at)
-                    seen += ln.syls[syl++].text.length
-                at += f.text.length
-                val reads = ln.ruby.getOrNull(syl) ?: continue
-                for (r in reads) {
-                    // The reading's span is in the SYLLABLE's characters; this
-                    // fragment may be a slice of that syllable, so what falls
-                    // outside the fragment belongs to a different one.
-                    val from = r.from.coerceIn(0, f.text.length)
-                    val to = r.to.coerceIn(from, f.text.length)
-                    if (to <= from) continue
-                    val before = fm.advance(f.text.substring(0, from))
-                    val wide = fm.advance(f.text.substring(from, to))
-                    mine.add(Set(f.x + before + wide / 2, r.text, f.start, f.end))
-                }
-            }
-            out.add(mine)
-        }
-        return out
-    }
-
-    /**
      * The second voice of a duet hangs off the opposite side, whatever the
      * base alignment is -- that contrast is the whole point of the flag.
      */
-    private fun alignOf(ln: Line): String =
+    internal fun alignOf(ln: Line): String =
         if (!ln.opposite) v.align
         else when (v.align) { "left" -> "right"; "center" -> "right"; else -> "left" }
 
@@ -236,77 +210,105 @@ open class Flow(protected val v: View) : Renderer() {
         tookHeight(p.total)
         val base = top - v.scroll
         val live = v.sounding
-        val margin = 40f
+        // A loose word is anywhere on the screen, whatever its line's own place.
+        val margin = if (adrift) height.toFloat() else 40f
         val loY = -margin - base
         val hiY = height + margin - base
+        troll.step(v, x0 * 2 + width, height.toFloat())
+        val last = ArrayList<Int>()
         for ((i, ln) in p.lines.withIndex()) {
-            if (ln.off >= hiY || ln.off + ln.h <= loY) continue
-            // A folding ad-lib fades as its room closes.
-            val shown = adlibShown[i] ?: 1f
-            if (shown <= 0.02f) continue
-            if (shown < 0.98f) {
-                val keep = c.saveLayerAlpha(x0 - 40f, base + ln.off - 40f, x0 + width + 40f, base + ln.off + ln.h + 80f,
-                                            (shown * 255).toInt())
-                paintLine(c, i, v.lines[i], ln, x0, base + ln.off, at, live)
-                c.restoreToCount(keep)
-            } else paintLine(c, i, v.lines[i], ln, x0, base + ln.off, at, live)
+            if (v.lines[i].credits.isNotEmpty() && v.creditsPin) {
+                paintLine(c, i, v.lines[i], ln, x0, pinCredits(v, base + ln.off, ln.h, height), at, live)
+                continue
+            }
+            if (ln.off >= hiY || ln.off + ln.h <= loY || farCloud(i, live)) continue
+            // The line being sung goes over the clouds of the rest.
+            if (v.clouds > 0f && (i in live || v.activation(i) > 0.02f)) { last.add(i); continue }
+            paintLine(c, i, v.lines[i], ln, x0, base + ln.off, at, live)
         }
+        for (i in last) paintLine(c, i, v.lines[i], p.lines[i], x0, base + p.lines[i].off, at, live)
     }
 
-    // ---- Ad-libs only with their line (renderers.py shut_adlibs / show_adlibs)
+    /** Whether No gravity or Clouds has the lines off their places. */
+    internal val adrift: Boolean get() = v.zeroG > 0f || v.clouds > 0f
 
-    /** An ad-lib opens this far ahead of its first word (ADLIB_EARLY). */
-    private val ADLIB_EARLY = 0.12
-    private val ADLIB_IN = 0.15
-    private val ADLIB_OUT = 0.6
-    /** {ad-lib line: how far it is open}, eased each frame. */
-    private val adlibShown = HashMap<Int, Float>()
-    private var adlibAt = 0.0
-    private var adlibLines: List<Line>? = null
+    /** Under Clouds, a line too far from the singing to have one out. */
+    internal fun farCloud(i: Int, live: List<Int>): Boolean =
+        v.clouds > 0f && live.isNotEmpty() && away(i, live) > 3
 
-    /** Each ad-lib's own lead line, through the group they share. */
-    private fun adlibLeads(): Map<Int, Int> {
+    private var leads: Triple<List<Line>, Int, Map<Int, Int>>? = null
+    /**
+     * {ad-lib line: its lead} -- its group's lead line, or the nearest lead
+     * above where it has no group. An ad-lib whose group has no lead never
+     * folds, so a document of nothing but backing vocals is still all there.
+     */
+    internal fun adlibLeads(): Map<Int, Int> {
         val lines = v.lines
+        leads?.let { (ls, n, got) -> if (ls === lines && n == lines.size) return got }
         val leadOf = HashMap<Int, Int>()
-        for ((i, ln) in lines.withIndex()) if (!ln.background && ln.group != null) leadOf.putIfAbsent(ln.group, i)
+        for ((i, ln) in lines.withIndex()) if (ln.group != null && !ln.background) leadOf.putIfAbsent(ln.group, i)
         val out = HashMap<Int, Int>()
+        var above: Int? = null
         for ((i, ln) in lines.withIndex()) {
-            if (!ln.background || ln.group == null) continue
-            val lead = leadOf[ln.group] ?: continue
-            // An interlude between them: it opens on its own clock.
-            val lo = minOf(i, lead) + 1; val hi = maxOf(i, lead)
-            if ((lo until hi).any { lines[it].dots }) continue
-            out[i] = lead
+            if (!ln.background) {
+                if (!ln.dots && ln.credits.isEmpty()) above = i
+                continue
+            }
+            val lead = if (ln.group != null) leadOf[ln.group] else above
+            if (lead != null) out[i] = lead
         }
+        leads = Triple(lines, lines.size, out)
         return out
     }
 
-    /** How open each ad-lib is this frame; empty with the setting off. */
-    private fun adlibOpen(pos: Double): Map<Int, Float> {
-        if (!v.adlibsWithLine) { adlibShown.clear(); return emptyMap() }
-        if (adlibLines !== v.lines) { adlibLines = v.lines; adlibShown.clear() }
-        val now = v.now
-        val step = (now - adlibAt).coerceIn(0.0, 0.1)
-        adlibAt = now
-        val reading = v.browse > 0.5f
-        val on = HashSet(v.sounding)
-        if (v.focusIdx >= 0) on.add(v.focusIdx)
-        for ((i, lead) in adlibLeads()) {
-            val s = v.lines[i].start
-            val soon = s != null && s - pos in 0.0..ADLIB_EARLY
-            val want = if (reading || i in on || lead in on || soon) 1f else 0f
-            val o = adlibShown[i]
-            adlibShown[i] = when {
-                o == null -> want
-                o < want -> minOf(want, o + (step / ADLIB_IN).toFloat())
-                o > want -> maxOf(want, o - (step / ADLIB_OUT).toFloat())
-                else -> o
-            }
+    private var placed: Pair<Map<Int, Int>, IntArray>? = null
+
+    /**
+     * Each line's place counted in main lines: an ad-lib has that of the line
+     * it hangs off, so it puts nothing further from the sung one.
+     */
+    internal fun places(): IntArray {
+        val leads = adlibLeads()
+        placed?.let { (of, got) -> if (of === leads) return got }
+        var at = -1
+        val out = IntArray(v.lines.size) { i ->
+            val lead = leads[i]
+            if (lead == null) at++
+            if (lead == null || lead < i) at else at + 1
         }
-        return adlibShown
+        placed = leads to out
+        return out
+    }
+
+    /**
+     * How many main lines [i] is from the sung one -- the desktop's `away`. A
+     * sung ad-lib lights itself only, unless nothing else is sung: measured
+     * from as well, it lit the lines round it as it started and dimmed them
+     * again as it ended.
+     */
+    internal fun away(i: Int, live: List<Int>): Int {
+        val here = v.focusIdx
+        if (i in live || i == here) return 0
+        val leads = adlibLeads()
+        val at = places()
+        if (i !in at.indices) return 6
+        var near = Int.MAX_VALUE
+        for (k in live) if (k in at.indices && k !in leads) near = min(near, abs(at[i] - at[k]))
+        if (here in at.indices && here !in leads) near = min(near, abs(at[i] - at[here]))
+        if (near == Int.MAX_VALUE) for (k in live) if (k in at.indices) near = min(near, abs(at[i] - at[k]))
+        return if (near == Int.MAX_VALUE) 6 else max(1, near)
     }
 
     private val GAP_EASE = 0.1
+
+    /** How much of its room gap line [ln] takes (the desktop's `gap_open`): 1 unless Hide idle gaps is on. */
+    internal fun gapOpen(ln: Line, pos: Double): Float {
+        if (!v.hideGaps || !v.synced) return 1f
+        val s = ln.start ?: return 1f
+        val e = ln.end ?: return 1f
+        val t = (minOf(pos - s, e - pos) / GAP_EASE).coerceIn(0.0, 1.0).toFloat()
+        return t * t * (3 - 2 * t)
+    }
     private var gapKey: Any? = null
     private var gapPlan: Plan? = null
 
@@ -315,12 +317,14 @@ open class Flow(protected val v: View) : Renderer() {
      * none until it starts, none again once it ends, eased over [GAP_EASE] at
      * both ends so the lines under it glide rather than jump. The same plan
      * comes back while nothing is opening or shutting, so the rectangles
-     * built on it stay kept. Ported from `plan` and `gap_open`.
+     * built on it stay kept. Ported from `plan` and `gap_open`; the amll
+     * column takes it too, as on the desktop, where it is `plan` itself.
+     * Ad-libs only with their line is the amll column's alone (renderers.md,
+     * 2026-10-19): the stack shows every ad-lib.
      */
-    private fun gapped(base: Plan, pos: Double): Plan {
-        val folds = adlibOpen(pos)
-        if (!v.hideGaps && folds.values.all { it >= 1f }) return base
-        val opens = (if (!v.hideGaps) emptyList() else v.lines.withIndex().filter { it.value.dots }).map { (i, ln) ->
+    internal fun gapped(base: Plan, pos: Double): Plan {
+        if (!v.hideGaps) return base
+        val opens = v.lines.withIndex().filter { it.value.dots }.map { (i, ln) ->
             val s = ln.start
             val e = ln.end
             val k = if (s == null || e == null) 1f else {
@@ -328,7 +332,7 @@ open class Flow(protected val v: View) : Renderer() {
                 t * t * (3 - 2 * t)
             }
             i to k
-        } + folds.filter { it.value < 1f }.map { (i, k) -> i to (k * k * (3 - 2 * k)) }
+        }
         val key = listOf(System.identityHashCode(base), opens)
         if (key == gapKey) gapPlan?.let { return it }
         val room = opens.toMap()
@@ -410,8 +414,7 @@ open class Flow(protected val v: View) : Renderer() {
         val fm = placed.face
         val ox = lineOx(ln, fm, x0)
 
-        var dist = if (live.isEmpty()) 6 else live.minOf { abs(idx - it) }
-        if (v.focusIdx >= 0) dist = min(dist, abs(idx - v.focusIdx))
+        val dist = away(idx, live)
         // A held word still moving after its line keeps the line sharp -- a
         // blurred line is one still picture -- and its float comes down at
         // `sink` rather than with the activation (the desktop's left_hold).
@@ -430,13 +433,14 @@ open class Flow(protected val v: View) : Renderer() {
         var falloff = max(0.10f, 0.32f - 0.055f * max(0, dist - 1)) * hush
         if (falloff < 0.60f) falloff += (0.60f - falloff) * v.browse
         var alpha = (falloff + 0.14f * acted) * (if (ln.background) 0.8f else 1.0f)
+        val free = alpha
         alpha *= vfade(y0 + fm.height() * 0.5f)
 
         // A line that is sounding sits a little higher than one that is not.
         val y = y0 + (1f - act) * 7f * v.lineDrop * (if (idx in live) 1 else 0)
 
         if (ln.credits.isNotEmpty()) {
-            drawCredits(c, ln, x0, y0, placed.face)
+            drawCredits(c, v, ln, x0, y0 + placed.face.height() * 1.4f, v.lyricWidth, v.align)
             return
         }
         // An unsynced document: every line the same, flat at 0.82 -- no line
@@ -447,7 +451,22 @@ open class Flow(protected val v: View) : Renderer() {
             return
         }
         if (ln.dots) {
-            drawDots(c, ln, fm, ox, y, pos, act, alpha)
+            // Faded by how much of its room the gap takes: with Hide idle gaps
+            // one not playing has none, and its dots sat on the next line
+            // (the desktop's paint_line, `* gap_open`).
+            drawDots(c, ln, fm, ox, y, pos, act, alpha * gapOpen(ln, pos))
+            return
+        }
+
+        if (adrift) {
+            // The window, not the column: the canvas runs a margin past the words on both sides.
+            val w = x0 * 2 + v.lyricWidth
+            val h = v.height.toFloat()
+            val base = v.baseColor(ln)
+            val sung = v.sungColor(ln)
+            if (v.clouds > 0f) troll.cloud(c, v, idx, ln.text, placed.sheet(), ox, y, pos, acted, free, dist, x0,
+                                           v.lyricWidth, w, h, base, sung, snap)
+            else troll.loose(c, v, idx, placed.sheet(), ox, y, pos, acted, free, w, h, base, sung, snap)
             return
         }
 
@@ -524,21 +543,27 @@ open class Flow(protected val v: View) : Renderer() {
         val cache = v.pictures ?: return
         val fm = placed.face
         val key = LineCache.Key(
-            ink = ln.text to ln.background, width = v.lyricWidth.toInt(),
+            ink = listOf(ln.text, ln.background, v.periodic), width = v.lyricWidth.toInt(),
             blur = level.coerceIn(0, LineCache.MAX_BLUR),
             size = fm.paint.textSize, align = alignOf(ln),
             color = v.baseColor(ln))
         val pm = cache.get(key) { bake(ln, placed, level) } ?: return
-        val pad = blurPad(level).toFloat()
+        // The picture's own padding, not the wanted level's: out of ration, the cache hands back the
+        // same line at the nearest level it holds, 6 px more or less padded per level. Placed by the
+        // wanted level's, every line under a new one slid right and down for a frame or two, then back.
+        val pad = padOf(pm)
         blitPaint.alpha = (alpha.coerceIn(0f, 1f) * 255).toInt()
         // On the same pixel grid as the live text: [drawBase] puts each
         // baseline on a whole pixel, and a picture left at a fraction slid
         // smoothly while the live line stepped -- during a scroll the lines
         // drifted against each other, and a line jumped as it changed from
         // one way of drawing to the other.
-        val k = placed.rubyH + fm.ascent()
+        val k = placed.lead + fm.ascent()
         c.drawBitmap(pm, ox - pad, onGrid(y + k) - k - pad, blitPaint)
     }
+
+    /** A baked picture's padding, from its size: [bake] makes it the lyric width plus that much each side. */
+    private fun padOf(pm: Bitmap): Float = ((pm.width - v.lyricWidth.toInt()) / 2).coerceAtLeast(0).toFloat()
 
     private val blitPaint = Paint().apply { isAntiAlias = true; isFilterBitmap = true }
 
@@ -559,11 +584,11 @@ open class Flow(protected val v: View) : Renderer() {
         val wasShader = paint.shader
         paint.shader = null
         paint.color = ink
-        var ry = pad + placed.rubyH + fm.ascent()
+        var ry = pad + placed.lead + fm.ascent()
         for ((ri, row) in placed.rows.withIndex()) {
             placed.rubyFace?.let { rufm ->
                 val up = Paint(rufm.paint).apply { shader = null; color = ink }
-                val by = ry - fm.ascent() - placed.rubyH + rufm.ascent()
+                val by = readBase(ry, fm, placed.rubyH, rufm, placed.place)
                 for (set in placed.ruby.getOrNull(ri).orEmpty())
                     bc.drawText(set.text,
                                 pad + set.cx - rufm.advance(set.text) / 2, by, up)
@@ -576,17 +601,23 @@ open class Flow(protected val v: View) : Renderer() {
             val rWas = rp.color
             rp.shader = null
             rp.color = ink
-            ry += fm.height() * 0.10f - fm.ascent() - placed.rubyH + rfm.ascent()
-            for (row in placed.roman) {
+            ry += fm.height() * 0.10f - fm.ascent() - placed.lead + rfm.ascent() + placed.romanLead
+            for ((ri, row) in placed.roman.withIndex()) {
                 for (f in row) bc.drawText(f.text, pad + f.x, ry, rp)
-                ry += rfm.height() * 1.04f
+                placed.romanRubyFace?.let { small ->
+                    val up = Paint(small.paint).apply { shader = null; color = ink }
+                    val by = readBase(ry, rfm, placed.romanBand, small, placed.place)
+                    for (set in placed.romanRuby.getOrNull(ri).orEmpty())
+                        bc.drawText(set.text, pad + set.cx - small.advance(set.text) / 2, by, up)
+                }
+                ry += rfm.height() * 1.04f + placed.romanBand
             }
             rp.color = rWas
         }
         paint.color = wasColor
         paint.shader = wasShader
         if (level <= 0) return bmp
-        val soft = softScale(bmp, blurFactor(level))
+        val soft = softScale(bmp, blurFactor(level, fm.paint.textSize))
         if (soft !== bmp) bmp.recycle()
         return soft
     }
@@ -632,17 +663,46 @@ open class Flow(protected val v: View) : Renderer() {
      * Where the light is along one row this frame -- the desktop's `Sweep` --
      * or null where each word fills from its own clock alone (the stack).
      */
-    protected open fun sweepOf(row: List<Stamped>, ox: Float, pos: Double): FloatArray? = null
+    internal open fun sweepOf(row: List<Stamped>, ox: Float, pos: Double): FloatArray? = null
+
+    /**
+     * Whether a row keeps one light all along it, its readings and its romanisation included
+     * (the AMLL column), rather than each piece filling from its own clock (the stack).
+     */
+    internal open val sweeps: Boolean = false
+
+    /**
+     * Where the fill stands in a piece of a row -- [px], [w] wide, [frac] through -- or
+     * infinity for all of it, or NaN for none. A piece the voice has not reached still takes the
+     * light spilling over from the one before it, where the row keeps one light: cut at each
+     * syllable, every split in a word showed as a seam. The desktop's `fill_shows` and `fill_edge`.
+     */
+    internal fun fillEdge(sweep: FloatArray?, px: Float, w: Float, frac: Float, soft: Float,
+                          rtl: Boolean = false): Float = when {
+        frac >= 1f || (snap && frac > 0f) -> Float.POSITIVE_INFINITY
+        frac > 0f -> px + w * (if (rtl) 1f - frac else frac)
+        sweep == null || snap -> Float.NaN
+        else -> nearEdge(sweep, px, w, rtl)?.takeIf { if (rtl) px + w > it - soft else px < it + soft } ?: Float.NaN
+    }
+
+    /**
+     * The sung colour up to [edge] and nothing past it, across [soft] either side; null where it is all
+     * sung. On a right-to-left row the sung side is the right.
+     */
+    private fun fillTo(edge: Float, soft: Float, sung: Int, rtl: Boolean = false): Shader? =
+        if (edge == Float.POSITIVE_INFINITY) null
+        else if (rtl) LinearGradient(edge - soft, 0f, edge + soft, 0f, sung and 0x00FFFFFF, sung, Shader.TileMode.CLAMP)
+        else LinearGradient(edge - soft, 0f, edge + soft, 0f, sung, sung and 0x00FFFFFF, Shader.TileMode.CLAMP)
 
     /** How soft the fill's edge is. */
-    protected open fun fadeOf(fm: Face): Float = max(0.75f, v.edge * fm.height() * 0.22f)
+    internal open fun fadeOf(fm: Face): Float = max(0.75f, v.edge * fm.height() * 0.22f)
 
     /** The light an unreached fragment belongs to: the nearest one behind it, or null. */
-    private fun nearEdge(edges: FloatArray, px: Float, w: Float): Float? {
+    private fun nearEdge(edges: FloatArray, px: Float, w: Float, rtl: Boolean): Float? {
         var best: Float? = null
         val mid = px + w * 0.5f
         for (ed in edges) {
-            if (ed > px + w) continue
+            if (if (rtl) ed < px else ed > px + w) continue
             if (best == null || abs(ed - mid) < abs(best - mid)) best = ed
         }
         return best
@@ -704,7 +764,7 @@ open class Flow(protected val v: View) : Renderer() {
         val paint = fm.paint
         paint.color = withAlpha(v.baseColor(ln), alpha)
         paint.shader = null
-        var ry = y + placed.rubyH + fm.ascent()
+        var ry = y + placed.lead + fm.ascent()
         for ((ri, row) in placed.rows.withIndex()) {
             val gy = onGrid(ry)
             // The reading first, so a lifted word carries it up with it.
@@ -737,10 +797,11 @@ open class Flow(protected val v: View) : Renderer() {
         // Left out, this row alone sat one furigana-height low -- and since
         // the glow and the fill put it where it belongs, what the screen
         // showed was the romanisation TWICE, a dim one over a sharp one.
-        ry += fm.height() * 0.10f - fm.ascent() - placed.rubyH + rfm.ascent()
-        for (row in placed.roman) {
+        ry += fm.height() * 0.10f - fm.ascent() - placed.lead + rfm.ascent() + placed.romanLead
+        for ((ri, row) in placed.roman.withIndex()) {
             for (f in row) c.drawText(f.text, ox + f.x, ry, rp)
-            ry += rfm.height() * 1.04f
+            romanReads(c, placed, ri, ox, ry, withAlpha(v.baseColor(ln), alpha * 0.85f), null)
+            ry += rfm.height() * 1.04f + placed.romanBand
         }
     }
 
@@ -762,12 +823,14 @@ open class Flow(protected val v: View) : Renderer() {
         val fm = placed.face
         val paint = fm.paint
         val sung = v.sungColor(ln)
-        var ry = y + placed.rubyH + fm.ascent()
+        var ry = y + placed.lead + fm.ascent()
         val soft = fadeOf(fm)
         for ((ri, row) in placed.rows.withIndex()) {
             val gy = onGrid(ry)
-            drawSets(c, ln, placed, ri, ox, gy, act, lifted, row, sung, pos)
+            val rtl = rowRtl(row)
             val sweep = sweepOf(row, ox, pos)
+            if (sweeps) sweepSets(c, placed, ri, ox, gy, act, lifted, row, sung, pos, sweep)
+            else drawSets(c, ln, placed, ri, ox, gy, act, lifted, row, sung, pos)
             for ((fi, f) in row.withIndex()) {
                 val s = f.start
                 val e = f.end
@@ -778,17 +841,8 @@ open class Flow(protected val v: View) : Renderer() {
                     else -> ((pos - s) / max(1e-6, e - s)).toFloat()
                 }
                 val px = ox + f.x
-                // A fragment the voice has not reached yet still takes the
-                // light spilling over from the one before it, where the row
-                // keeps one light (the AMLL column): cut at each syllable,
-                // every split in a word showed as a seam.
-                var lead: Float? = null
-                if (frac <= 0f) {
-                    if (sweep == null || snap) continue
-                    val ed = nearEdge(sweep, px, f.w) ?: continue
-                    if (px >= ed + soft) continue
-                    lead = ed
-                }
+                val edge = fillEdge(sweep, px, f.w, frac, soft, rtl)
+                if (edge.isNaN()) continue
                 val singing = pos >= s && pos < e
                 val rise = (lifted[ri to fi] ?: 0f) + popLiftOf(s, e, pos, act, fm)
                 val flight = flights[Triple(false, ri, fi)]
@@ -805,7 +859,7 @@ open class Flow(protected val v: View) : Renderer() {
                 // `held` is how long the note is: a word gone by in a
                 // sixteenth has no time to light up.
                 val held = min(1.0f, max(0.0f, ((e - s - 0.18) / 1.1).toFloat()))
-                val glowInk = if (v.glowWhite) android.graphics.Color.WHITE else sung
+                val glowInk = glowInk(v, sung)
                 if (halo && v.glowScale > 0f && singing && held > 0.02f)
                     drawHalo(c, f.text.trimEnd(), fm, px, gy, rise, frac, act, held, glowInk)
 
@@ -821,15 +875,18 @@ open class Flow(protected val v: View) : Renderer() {
                     paint.color = withAlpha(v.baseColor(ln), act)
                     c.drawText(f.text, px, gy - rise, paint)
                 }
-                val shader = if (lead != null) LinearGradient(lead - soft, 0f, lead + soft, 0f,
-                        sung, sung and 0x00FFFFFF, Shader.TileMode.CLAMP)
-                    else fillShader(px, f.w, frac, fm, sung)
+                val shader = fillTo(edge, soft, sung, rtl)
                 val em = emphs[ri to fi]
+                // How far each letter of a held word stands from its rest place. The fill edge and
+                // its light travel WITH the letters: fixed where they sit at rest, the edge fell in
+                // the gap the spread opens, a hard line at every syllable split.
+                val shifts = em?.let { letterShifts(it, f.text, fm) }
                 // A held word's light goes under its letters, so their ink covers it.
-                em?.let { drawEmph(c, it, px, gy - rise, fm, glowInk, act, lead ?: (px + f.w * frac)) }
+                if (em != null) drawEmph(c, em, px, gy - rise, fm, glowInk, act,
+                                         edge.takeIf { it != Float.POSITIVE_INFINITY && !rtl }, soft, shifts!!)
                 paint.shader = shader
                 paint.color = withAlpha(sung, act)
-                if (em != null) drawLetters(c, em, f.text, px, gy - rise, fm) { shader }
+                if (em != null) drawLetters(c, em, f.text, px, gy - rise, fm, shifts) { shader }
                 else glide(c, f.text, px, gy - rise, fm)
                 paint.shader = null
                 if (turning) c.restore()
@@ -838,8 +895,11 @@ open class Flow(protected val v: View) : Renderer() {
         }
         val rfm = placed.romanFace ?: return
         val rp = rfm.paint
-        ry += fm.height() * 0.10f - fm.ascent() - placed.rubyH + rfm.ascent()
-        for (row in placed.roman) {
+        ry += fm.height() * 0.10f - fm.ascent() - placed.lead + rfm.ascent() + placed.romanLead
+        val rsoft = fadeOf(rfm)
+        for ((ri, row) in placed.roman.withIndex()) {
+            val rtl = rowRtl(row)
+            val sweep = sweepOf(row, ox, pos)
             for (f in row) {
                 val s = f.start
                 val e = f.end
@@ -849,14 +909,16 @@ open class Flow(protected val v: View) : Renderer() {
                     pos <= s -> 0.0f
                     else -> ((pos - s) / max(1e-6, e - s)).toFloat()
                 }
-                if (frac <= 0f) continue
                 val px = ox + f.x
-                rp.shader = fillShader(px, f.w, frac, rfm, sung)
+                val edge = fillEdge(sweep, px, f.w, frac, rsoft, rtl)
+                if (edge.isNaN()) continue
+                rp.shader = fillTo(edge, rsoft, sung, rtl)
                 rp.color = withAlpha(sung, act * 0.85f)
                 c.drawText(f.text, px, ry, rp)
                 rp.shader = null
             }
-            ry += rfm.height() * 1.04f
+            romanReads(c, placed, ri, ox, ry, withAlpha(sung, act * 0.85f), pos)
+            ry += rfm.height() * 1.04f + placed.romanBand
         }
     }
 
@@ -881,15 +943,13 @@ open class Flow(protected val v: View) : Renderer() {
         val was = paint.color
         val wasShader = paint.shader
         paint.shader = null
-        val by = gy - placed.face.ascent() - placed.rubyH + rufm.ascent()
+        val by = readBase(gy, placed.face, placed.rubyH, rufm, placed.place)
         for (set in sets) {
             val s = set.start
             val e = set.end
             if (sung != null && (s == null || pos < s)) continue
             // The reading rides the lift of the fragment it sits over.
-            val fi = row.indices.minByOrNull {
-                Math.abs((row[it].x + row[it].w / 2) - set.cx)
-            } ?: 0
+            val fi = below(row, set, rufm, placed.place)
             val lift = lifted[ri to fi] ?: 0f
             paint.color = if (sung == null) withAlpha(v.baseColor(ln), alpha)
                 else withAlpha(sung, alpha * (if (e != null && pos >= e) 1.0f else 0.55f))
@@ -900,34 +960,71 @@ open class Flow(protected val v: View) : Renderer() {
         paint.shader = wasShader
     }
 
-    /**
-     * The footer under the last line.
-     *
-     * Dim and unanimated -- it is not part of the song and should never look
-     * like the next thing to be sung. The songwriters are the song's own
-     * credit and are drawn brighter than the rest, however many lines of them
-     * there are.
-     */
-    private fun drawCredits(c: Canvas, ln: Line, x0: Float, y: Float, fm: Face) {
-        val cfm = v.creditFace()
-        val paint = cfm.paint
-        val was = paint.color
-        paint.shader = null
-        var ry = y + fm.height() * 1.4f
-        for ((row, part) in creditRows(ln.credits, cfm, v.lyricWidth)) {
-            paint.color = ((if (part == 0) 120 else 88) shl 24) or 0x00EAEAEA
-            val w = cfm.advance(row)
-            val x = when (v.align) {
-                "center" -> x0 + (v.lyricWidth - w) / 2
-                "right" -> x0 + v.lyricWidth - w
-                else -> x0
+    /** Which fragment of [row] a reading belongs to: the one it stands over, else the nearest. */
+    private fun below(row: List<Stamped>, set: Reading, small: Face, place: String): Int {
+        val at = readAt(set, small, place)
+        val on = row.indexOfFirst { at >= it.x && at < it.x + it.w }
+        return if (on >= 0) on else row.indices.minByOrNull { abs((row[it].x + row[it].w / 2) - at) } ?: 0
+    }
+
+    /** One romanised row's own readings; with a [pos], only as far as each has been sung. */
+    private fun romanReads(c: Canvas, placed: Placed, ri: Int, ox: Float, ry: Float, ink: Int, pos: Double?) {
+        val small = placed.romanRubyFace ?: return
+        val rfm = placed.romanFace ?: return
+        val by = readBase(ry, rfm, placed.romanBand, small, placed.place)
+        val paint = small.paint
+        for (set in placed.romanRuby.getOrNull(ri).orEmpty()) {
+            val w = small.advance(set.text)
+            val x = ox + set.cx - w / 2
+            paint.shader = null
+            if (pos != null) {
+                val s = set.start ?: continue
+                val e = set.end ?: continue
+                if (pos <= s) continue
+                if (pos < e) {
+                    val edge = x + w * ((pos - s) / max(1e-6, e - s)).toFloat()
+                    paint.shader = fillTo(edge, fadeOf(small), ink)
+                }
             }
-            c.drawText(row, x, ry, paint)
-            drawCreditLinks(c, row, part, x, ry, cfm, if (part == 0) 120 else 88, v.creditLinks, v.creditHot)
-            drawCreditFaces(c, row, x, ry, cfm, v.creditFaces)
-            ry += cfm.height() * 1.4f
+            paint.color = ink
+            c.drawText(set.text, x, by, paint)
+            paint.shader = null
+        }
+    }
+
+    /**
+     * The sung half of the readings over one row where the row keeps one light: filled where the
+     * light stands on the kanji under it, not switched on with it (the desktop's _paint_line_at).
+     */
+    private fun sweepSets(c: Canvas, placed: Placed, ri: Int, ox: Float, gy: Float, act: Float,
+                          lifted: Map<Pair<Int, Int>, Float>, row: List<Stamped>, sung: Int,
+                          pos: Double, sweep: FloatArray?) {
+        val rufm = placed.rubyFace ?: return
+        val sets = placed.ruby.getOrNull(ri).orEmpty()
+        if (sets.isEmpty()) return
+        val paint = rufm.paint
+        val was = paint.color
+        val wasShader = paint.shader
+        val soft = fadeOf(rufm)
+        val by = readBase(gy, placed.face, placed.rubyH, rufm, placed.place)
+        for (set in sets) {
+            val s = set.start ?: continue
+            val e = set.end ?: continue
+            val fi = below(row, set, rufm, placed.place)
+            val rw = rufm.advance(set.text)
+            val rx = ox + set.cx - rw / 2
+            var frac = if (pos >= e) 1f else if (pos <= s) 0f else ((pos - s) / max(1e-6, e - s)).toFloat()
+            val under = row.getOrNull(fi)
+            if (under != null && frac > 0f && frac < 1f)
+                frac = ((ox + under.x + under.w * frac - rx) / max(1e-6f, rw)).coerceIn(0f, 1f)
+            val edge = fillEdge(sweep, rx, rw, frac, soft)
+            if (edge.isNaN()) continue
+            paint.shader = fillTo(edge, soft, sung)
+            paint.color = withAlpha(sung, act)
+            c.drawText(set.text, rx, by - (lifted[ri to fi] ?: 0f), paint)
         }
         paint.color = was
+        paint.shader = wasShader
     }
 
     /**
@@ -938,29 +1035,63 @@ open class Flow(protected val v: View) : Renderer() {
      * held is still a word being sung.
      */
     private fun drawEmph(c: Canvas, emph: Emph, px: Float, baseline: Float,
-                         fm: Face, sung: Int, act: Float, edge: Float) {
+                         fm: Face, sung: Int, act: Float, edge: Float?, soft: Float,
+                         shifts: FloatArray) {
         // The light behind each character of a held word, as the desktop's
         // `emph_glow` draws it: a blurred halo, added, under the letter and
         // only where the fill has reached -- never the letter drawn twice.
+        // Faded out across the edge, which each letter carries along with it,
+        // and at the word's own light on the letter being reached ([spill]).
+        // A null edge is a fragment sung whole.
         val cache = v.halos ?: return
         val xs = letterXs(emph, px, fm)
-        val soft = max(0.75f, v.edge * fm.height() * 0.22f)
         emphPaint.colorFilter = android.graphics.PorterDuffColorFilter(sung, android.graphics.PorterDuff.Mode.SRC_IN)
         for ((i, p) in emph.parts.withIndex()) {
             val x = xs[i]
-            if (edge + soft <= x) continue
-            if (p.light <= 0.004f) continue
-            val radius = max(1, Math.round(glowOf(p.text, fm, emph.held).radius * EMPH_HALO_SIZE * 0.5f))
-            val pm = cache.get(p.text, fm, radius) ?: continue
+            val at = edge?.plus(shifts[i])
+            if (at != null && at + soft <= x) continue
+            val radius = haloRadius(p, emph, fm)
             val pad = radius * 3
+            val right = haloRight(p, x, radius, fm)
+            val light = spill(p.light, emph.lit, at, soft, right)
+            if (light <= 0.004f) continue
+            val pm = cache.get(p.text, fm, radius) ?: continue
             val gw = pm.width.toFloat(); val gh = pm.height.toFloat()
             val ccx = x - pad + gw / 2
             val ccy = baseline - fm.ascent() - pad + gh / 2 - p.up
-            emphPaint.alpha = (min(1f, act * p.light * EMPH_HALO_SCALE) * 255).toInt()
-            c.drawBitmap(pm, android.graphics.Rect(0, 0, pm.width, pm.height),
-                android.graphics.RectF(ccx - gw * p.scale / 2, ccy - gh * p.scale / 2,
-                                       ccx + gw * p.scale / 2, ccy + gh * p.scale / 2), emphPaint)
+            emphPaint.alpha = (min(1f, act * light * EMPH_HALO_SCALE) * 255).toInt()
+            val box = android.graphics.RectF(ccx - gw * p.scale / 2, ccy - gh * p.scale / 2,
+                                             ccx + gw * p.scale / 2, ccy + gh * p.scale / 2)
+            if (at == null || at - soft >= right) {
+                c.drawBitmap(pm, android.graphics.Rect(0, 0, pm.width, pm.height), box, emphPaint)
+                continue
+            }
+            // Only the letters the edge is crossing: the halo, faded out to the right of it.
+            if (at + soft <= box.left) continue
+            val halo = android.graphics.BitmapShader(pm, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            halo.setLocalMatrix(android.graphics.Matrix().apply {
+                setScale(box.width() / gw, box.height() / gh); postTranslate(box.left, box.top)
+            })
+            emphPaint.shader = android.graphics.ComposeShader(halo,
+                LinearGradient(at - soft, 0f, at + soft, 0f, -1, 0x00FFFFFF, Shader.TileMode.CLAMP),
+                android.graphics.PorterDuff.Mode.DST_IN)
+            c.drawRect(box, emphPaint)
+            emphPaint.shader = null
         }
+    }
+
+    /** How far the light behind one letter is blurred, and where it ends on the right. */
+    internal fun haloRadius(p: Lit, emph: Emph, fm: Face): Int =
+        max(1, Math.round(glowOf(p.text, fm, emph.held).radius * EMPH_HALO_SIZE * 0.5f))
+    internal fun haloRight(p: Lit, x: Float, radius: Int, fm: Face): Float {
+        val wide = fm.advance(p.text) + radius * 6
+        return x - radius * 3 + wide / 2 + wide * p.scale / 2
+    }
+
+    /** How far each letter of a held fragment stands from where it sits at rest -- the desktop's `emph_shifts`. */
+    internal fun letterShifts(emph: Emph, text: String, fm: Face): FloatArray {
+        val rest = fm.offsets(text.trimEnd(), emph.parts.map { it.text })
+        return FloatArray(emph.parts.size) { i -> emph.parts[i].dx.let { if (it.isNaN()) 0f else it - rest[i] } }
     }
 
     private val emphPaint = Paint().apply {
@@ -1037,13 +1168,27 @@ open class Flow(protected val v: View) : Renderer() {
         c.drawBitmap(m.bm, x - m.pad, baseline - fm.ascent() - m.pad, fm.paint)
     }
 
-    /** A held fragment drawn a letter at a time, in the paint as it stands (with [shader] for the fill). */
+    /**
+     * A held fragment drawn a letter at a time, in the paint as it stands (with [shader] for the
+     * fill). With [shifts], the fill moves along with each letter, so every one is filled exactly
+     * as far as it would be standing still.
+     */
     private inline fun drawLetters(c: Canvas, emph: Emph, text: String, px: Float, baseline: Float, fm: Face,
+                                   shifts: FloatArray? = null,
                                    shader: () -> android.graphics.Shader?) {
         if (emph.parts.joinToString("") { it.text } != text.trim()) { fm.paint.shader = shader(); c.drawText(text, px, baseline, fm.paint); return }
         val xs = letterXs(emph, px, fm, text)
-        fm.paint.shader = shader()
-        for ((i, p) in emph.parts.withIndex()) letter(c, p, xs[i], baseline, fm)
+        val fill = shader()
+        fm.paint.shader = fill
+        for ((i, p) in emph.parts.withIndex()) {
+            val by = if (fill != null && shifts != null) shifts[i] else 0f
+            if (abs(by) < 0.01f) { letter(c, p, xs[i], baseline, fm); continue }
+            // The gradient sits still in the canvas, so the canvas is what is moved.
+            c.save()
+            c.translate(by, 0f)
+            letter(c, p, xs[i] - by, baseline, fm)
+            c.restore()
+        }
     }
 
     /** How much wider than the line's own blur the trailing glow is. */
@@ -1107,11 +1252,11 @@ open class Flow(protected val v: View) : Renderer() {
         val level = min(LineCache.MAX_BLUR, lo + allGlowSpread)
         val sung = v.sungColor(ln)
         val key = LineCache.Key(
-            ink = ln.text to ln.background, width = v.lyricWidth.toInt(),
+            ink = listOf(ln.text, ln.background, v.periodic), width = v.lyricWidth.toInt(),
             blur = level, size = fm.paint.textSize, align = alignOf(ln),
             color = sung)
         val pm = cache.get(key) { bake(ln, placed, level, sung) } ?: return
-        val pad = blurPad(level).toFloat()
+        val pad = padOf(pm)
         val full = min(1.0f, act * allGlowLevel * v.wordGlow)
         val past = full * allGlowPast
         val trail = allGlowTrail * fm.height()
@@ -1293,19 +1438,6 @@ open class Flow(protected val v: View) : Renderer() {
 
     private val haloPaint = Paint().apply { isAntiAlias = true; isFilterBitmap = true }
 
-    /**
-     * The gradient the sung half of one fragment is drawn through, or null
-     * where the fragment is finished and the flat colour will do.
-     */
-    private fun fillShader(px: Float, w: Float, frac: Float, fm: Face,
-                           sung: Int): Shader? {
-        if (frac >= 1.0f || snap) return null
-        val edge = px + w * frac
-        val soft = fadeOf(fm)
-        return LinearGradient(edge - soft, 0f, edge + soft, 0f,
-                              sung, sung and 0x00FFFFFF, Shader.TileMode.CLAMP)
-    }
-
     private fun withAlpha(color: Int, a: Float): Int {
         val alpha = ((color ushr 24) * a.coerceIn(0f, 1f)).toInt().coerceIn(0, 255)
         return (alpha shl 24) or (color and 0x00FFFFFF)
@@ -1421,7 +1553,7 @@ open class Flow(protected val v: View) : Renderer() {
      * but finished it off, so what focus deletes is something already
      * invisible and what the reader sees is the periphery blurring away.
      */
-    internal fun focusTrim(dist: Int): Pair<Float, Boolean>? {
+    internal open fun focusTrim(dist: Int): Pair<Float, Boolean>? {
         // No guard for focus being off. The caller asks this only when it is
         // on, exactly as the desktop does, and a guard here would be a second
         // copy of that rule -- answering differently from the desktop for a

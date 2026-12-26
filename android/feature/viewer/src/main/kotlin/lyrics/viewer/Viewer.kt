@@ -71,7 +71,7 @@ fun Viewer(
     val drawAs = if (reviewing && set.reviewRenderer != "keep") set.reviewRenderer else null
     val wide = LocalConfiguration.current.screenWidthDp >= 600
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    val calmNow = androidx.compose.runtime.remember(ctx) { reducedMotion(ctx) }
+    val calmNow = calm(set)
 
     Box(Modifier.fillMaxSize()) {
         // Under the cutout on purpose.
@@ -82,6 +82,7 @@ fun Viewer(
                             palette.take(set.meshColors.coerceAtLeast(1))),
             fade = if (calmNow) 0f else set.bgFade,
         )
+        if (set.vignette) Vignette(set.trueBlack)
 
         val inside = Modifier
             .fillMaxSize()

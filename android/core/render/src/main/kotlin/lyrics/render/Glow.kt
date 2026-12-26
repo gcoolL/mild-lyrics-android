@@ -90,3 +90,20 @@ class GlowCache(private val budget: Long = 8L shl 20) {
         bytes = 0
     }
 }
+
+/**
+ * The ink a line's glow is drawn in: its sung colour at full value, or white
+ * under Glow colour "white" -- the desktop's `glow_colour`. Full value keeps
+ * the hue and saturation and lifts the brightest channel to 255.
+ */
+fun glowInk(v: View, sung: Int): Int {
+    val a = (sung ushr 24) and 0xFF
+    if (v.glowWhite) return (a shl 24) or 0xFFFFFF
+    val r = (sung shr 16) and 0xFF
+    val g = (sung shr 8) and 0xFF
+    val b = sung and 0xFF
+    val m = maxOf(r, g, b)
+    if (m == 0) return (a shl 24) or 0xFFFFFF
+    fun up(x: Int) = (x * 255 + m / 2) / m
+    return (a shl 24) or (up(r) shl 16) or (up(g) shl 8) or up(b)
+}

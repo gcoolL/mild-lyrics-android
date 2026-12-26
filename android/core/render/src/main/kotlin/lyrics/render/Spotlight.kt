@@ -80,7 +80,7 @@ class Spotlight(v: View) : Pinned(v) {
                 continue
             }
             val rows = rowsOf(ln, big, width)
-            val h = rows.size * big.height() * 1.06f
+            val h = blockH(ln, rows, big, width)
             val top = height * 0.46f - h / 2
             drawBlock(c, ln, rows, big, x0, width, top, at, act, act * 0.34f)
             if (i == now) {
@@ -91,14 +91,17 @@ class Spotlight(v: View) : Pinned(v) {
         }
         val mid = now ?: return
         foot += drawAdlibs(c, mid, live, small, x0, width, foot, at)
+        var under = foot
         for ((i, below) in listOf(prv to false, nxt to true)) {
             if (i == null || v.lines[i].dots) continue
             val rows = rowsOf(v.lines[i], small, width)
-            val h = rows.size * small.height() * 1.06f
+            val h = blockH(v.lines[i], rows, small, width)
             val top = if (below) foot + small.height() * 0.9f
                       else head - small.height() * 0.9f - h
             drawBlock(c, v.lines[i], rows, small, x0, width, top, at, 0f, 0.30f)
             mark(i, top, h, x0, width, v.scroll)
+            if (below) under = top + h
         }
+        creditsHere(c, x0, width, under + small.height() * 0.5f, height, at)
     }
 }

@@ -21,6 +21,7 @@ object Presets {
         "pop_linger", "pop_glow", "glow_tint",
         "kawarp_warp", "kawarp_blur", "kawarp_saturation", "kawarp_scale",
         "viz", "viz_mode", "viz_dim", "beat",
+        "credits_pin", "zero_g", "clouds", "off_by_one", "searching", "peppers", "jelly", "periodic",
     )
 
     /**
@@ -103,6 +104,8 @@ object Presets {
         "bg_motion" to 1.0, "bg_fade" to 0.6, "motion_art" to true, "interlude" to 4.0,
         "spin" to 0.0, "float_up" to 0.0, "sung_color" to "auto", "renderer" to "flow",
         "pop_linger" to 0.0, "pop_glow" to 0.0, "glow_tint" to "word",
+        "credits_pin" to false, "zero_g" to 0.0, "clouds" to 0.0, "off_by_one" to 0.0, "searching" to 0.0,
+        "peppers" to 0.0, "jelly" to 0.0, "periodic" to "off",
     )
 
     /**
@@ -134,7 +137,9 @@ object Presets {
             "align" to "left", "font_scale" to 1.0, "line_spacing" to 1.0, "focus" to 0,
             "sung_color" to "white", "duet_color" to "off", "font" to "",
             "pop" to 1.0, "rise" to 1.0, "edge" to 1.0, "glow" to 1.0,
-            "glow_tint" to "white", "focus_height" to 0.37, "bg" to "kawarp", "renderer" to "braccato"),
+            "glow_tint" to "white", "focus_height" to 0.37, "bg" to "kawarp", "renderer" to "braccato",
+            // Better Lyrics' own scroll lead, and no depth blur, as the desktop's preset (2026-12-13).
+            "scroll_lead" to 0.5, "blur" to 0.0),
         // Nothing moves that does not have to: for reading along, or a
         // phone on a stand across the room.
         "Calm" to DEFAULT + mapOf(

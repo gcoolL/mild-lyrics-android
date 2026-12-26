@@ -160,7 +160,7 @@ private fun syllables(parent: El, spaced: Boolean): MutableList<Dict> {
 }
 
 /** The same peel as [unwrap], for an ad-lib written as one piece of text. */
-private fun unbracket(text: String): String {
+fun unbracket(text: String): String {
     val close = PAIRS[text.take(1)]
     if (close != null && text.length > 2 && text.endsWith(close)) {
         return text.substring(1, text.length - 1).trim().ifEmpty { text }
@@ -254,6 +254,7 @@ private fun credits(root: El): Triple<List<String>, String, Map<String, String>>
     val writers = mutableListOf<String>()
     var maker = ""
     var login = ""
+    var uid = ""
     val seen = mutableSetOf<String>()
     val said = linkedMapOf<String, String>()
     for (el in head.iter()) {
@@ -270,16 +271,71 @@ private fun credits(root: El): Triple<List<String>, String, Map<String, String>>
             if (key == "ttmlAuthorGithubLogin" || key == "ttmlAuthor") {
                 if (maker.isEmpty()) maker = value
                 if (key == "ttmlAuthorGithubLogin" && login.isEmpty()) login = value
+            } else if (key == "ttmlAuthorGithub" && value.isNotEmpty() && value.all { it.isDigit() }) {
+                if (uid.isEmpty()) uid = "github:$value"
             } else if (key != null && AMLL_LABELS.containsKey(key) && value.isNotEmpty()) {
                 said.putIfAbsent(AMLL_LABELS[key]!!, value)
             }
         }
     }
+    if (maker.isNotEmpty() && uid.isNotEmpty()) said["_maker_id"] = uid
     // amll-ttml-db names its maker by GitHub login: their profile is the
     // credit's link, as Spicy's own `url` is for its contributors.
     if (maker.isNotEmpty() && maker == login && Regex("[A-Za-z0-9-]+").matches(login))
         said["_maker_url"] = "https://github.com/$login"
     return Triple(writers, maker, said)
+}
+
+private typealias Said = List<Pair<String, Double?>>
+
+/** Apple's per-syllable readings by line key: the lead's, and each backing voice's. */
+private fun translits(root: El): Map<String, Pair<Said, List<Said>>> {
+    val out = HashMap<String, Pair<Said, List<Said>>>()
+    for (el in root.iter()) {
+        if (el.tag != "text") continue
+        val key = el.attr("for")?.takeIf { it.isNotEmpty() } ?: continue
+        fun said(x: El) = x.itertext().trim() to secs(x.attr("begin"))
+        val spans = el.children.filter { it.tag == "span" }
+        out.putIfAbsent(key, spans.filter { it.attr("role").isNullOrEmpty() }.map(::said) to
+            spans.filter { it.attr("role") == "x-bg" }
+                .map { bg -> bg.children.filter { it.tag == "span" && it.attr("role").isNullOrEmpty() }.map(::said) })
+    }
+    return out
+}
+
+/** The reading an amll-ttml-db file gives a whole line or backing run. */
+private fun xRoman(el: El): String = el.children.filter { it.tag == "span" && it.attr("role") == "x-roman" }
+    .map { it.itertext().trim().split(Regex("\\s+")).joinToString(" ") }.firstOrNull { it.isNotEmpty() } ?: ""
+
+/** Hang readings on syllables: by position when the counts agree, and by start time when they do not. */
+private fun pairRoman(syls: List<Dict>, said: Said) {
+    if (said.isEmpty() || syls.isEmpty()) return
+    if (said.size == syls.size) {
+        for ((y, r) in syls.zip(said)) if (r.first.isNotEmpty()) y["TransliteratedText"] = r.first
+        return
+    }
+    val at = HashMap<Long, String>()
+    for ((r, t) in said) if (r.isNotEmpty() && t != null) at.putIfAbsent(Math.round(t * 1000), r)
+    for (y in syls) y.num("StartTime")?.let { at[Math.round(it * 1000)] }?.let { y["TransliteratedText"] = it }
+}
+
+private const val GLUED_LETTERS = 20
+
+/**
+ * Whether some line's Latin spans, read unspaced, run into a word too long to
+ * be one: the sign of a file that never spaces, not of a few split words.
+ */
+private fun runsOn(paras: List<El>): Boolean {
+    for (p in paras) for (parent in listOf(p) + p.children.filter { it.attr("role") == "x-bg" }) {
+        var run = 0
+        for (sp in parent.children) {
+            if (sp.tag != "span" || !sp.attr("role").isNullOrEmpty()) continue
+            val text = sp.itertext()
+            run = if (latin(text)) run + text.count { it.isLetter() } else 0
+            if (run > GLUED_LETTERS) return true
+        }
+    }
+    return false
 }
 
 /** Apple-style TTML into the document shape, or null where it is not one. */
@@ -297,7 +353,8 @@ fun parseTtml(xml: String): JsonObject? {
     // nothing, and reading those by the spacing rule glues every word together.
     val spaced = paras.any { p ->
         p.children.any { it.tag == "span" && it.tail != it.tail.trim() }
-    }
+    } || !runsOn(paras)
+    val readings = translits(root)
 
     val items = mutableListOf<Dict>()
     var cjk = false
@@ -305,6 +362,9 @@ fun parseTtml(xml: String): JsonObject? {
         val ps = secs(p.attr("begin"))
         val pe = secs(p.attr("end"))
         var lead: Dict? = group(p, spaced)
+        val (saidLead, saidBg) = readings[p.attr("key") ?: ""] ?: (emptyList<Pair<String, Double?>>() to emptyList())
+        @Suppress("UNCHECKED_CAST")
+        pairRoman(lead!!["Syllables"] as List<Dict>, saidLead)
         val bg = mutableListOf<Dict>()
         var ahead = p.text.trim().isEmpty()
         for (sp in p.children) {
@@ -316,10 +376,15 @@ fun parseTtml(xml: String): JsonObject? {
                 if (ahead) g["WrittenAhead"] = true
                 @Suppress("UNCHECKED_CAST")
                 if ((g["Syllables"] as MutableList<Dict>).isEmpty()) {
-                    g["Text"] = unbracket(sp.itertext().trim())
+                    // Its own words, without the reading or translation written inside it.
+                    g["Text"] = unbracket((sp.text + sp.children.filter { it.attr("role").isNullOrEmpty() }
+                        .joinToString("") { it.itertext() + it.tail }).trim())
                 }
                 @Suppress("UNCHECKED_CAST")
-                if ((g["Syllables"] as MutableList<Dict>).isNotEmpty() || g["Text"] != null) bg.add(g)
+                if (bg.size < saidBg.size) pairRoman(g["Syllables"] as List<Dict>, saidBg[bg.size])
+                xRoman(sp).let { if (it.isNotEmpty()) g["TransliteratedText"] = it }
+                @Suppress("UNCHECKED_CAST")
+                if ((g["Syllables"] as MutableList<Dict>).isNotEmpty() || !(g["Text"] as? String).isNullOrEmpty()) bg.add(g)
             } else if (sp.tag == "span" && role == null) {
                 ahead = false
             }
@@ -341,12 +406,13 @@ fun parseTtml(xml: String): JsonObject? {
             text = sb.toString().trim()
         }
         if (text.trim().isEmpty()) {
-            for (g in bg) g.remove("LeadIn")
+            for (g in bg) { g.remove("LeadIn"); g.remove("WrittenAhead") }
             if (bg.isEmpty()) continue
         }
         cjk = cjk || CJK.containsMatchIn(text)
 
         val item: Dict = linkedMapOf("Text" to text)
+        xRoman(p).let { if (it.isNotEmpty()) item["TransliteratedText"] = it }
         if (lead != null) {
             if (ps != null) lead.putIfAbsent("StartTime", ps)
             if (pe != null) lead.putIfAbsent("EndTime", pe)

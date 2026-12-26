@@ -74,6 +74,16 @@ fun markOnly(text: String?): Boolean {
         !WORD_MARKS.matches(s.trim())
 }
 
+/** Whether a punctuation syllable is said, as the dot of "Twitch.tv": `.`, `/` or `:` welded to words on both sides. */
+internal fun spokenMark(prev: JsonObject, y: JsonObject, next: JsonObject?): Boolean {
+    val said = y.textOf("Text").trim()
+    if (next == null || said.isEmpty() || said.any { it !in "./:" }) return false
+    val before = prev.textOf("Text").trimEnd('\u200b')
+    val after = next.textOf("Text").trimStart('\u200b')
+    return (prev.flagOf("IsPartOfWord") || y.flagOf("IsPartOfWord")) &&
+        before.lastOrNull()?.isLetterOrDigit() == true && after.firstOrNull()?.isLetterOrDigit() == true
+}
+
 /**
  * The line without a bracket the lifted piece left hanging open.
  *
@@ -495,7 +505,9 @@ internal fun liftStrays(out: MutableList<MutableMap<String, JsonElement>>,
         groups.sortBy { it.numOrNull("StartTime") ?: 0.0 }
         ln["Background"] = JsonArray(groups)
         JsonObject(ln).numOrNull("EndTime")?.let {
-            ln["EndTime"] = JsonPrimitive(maxOf(it, ge))
+            // An ad-lib may run on as a background, not stretch its host over the next line.
+            val nxt = out.getOrNull(at + 1)?.let { n -> lineStart(JsonObject(n)) }
+            ln["EndTime"] = JsonPrimitive(maxOf(it, if (nxt != null) minOf(ge, maxOf(it, nxt)) else ge))
         }
         // Deliberately not marked spoken for: the donor's list is walked once
         // here, and the caller runs this over a second donor whose lines are

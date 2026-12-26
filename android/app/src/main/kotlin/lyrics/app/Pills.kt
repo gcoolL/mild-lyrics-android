@@ -7,6 +7,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -25,7 +26,8 @@ import kotlinx.coroutines.delay
  * 30 min", "Recognised: …" -- for a couple of seconds, one at a time.
  */
 object Pills {
-    class Said(val text: String, val secs: Double, val id: Long = System.nanoTime())
+    /** [next]: Up next. It stays longest, so it leaves the buttons at both ends of the top row free, and a tap puts it away. */
+    class Said(val text: String, val secs: Double, val next: Boolean = false, val id: Long = System.nanoTime())
     var now by mutableStateOf<Said?>(null)
         private set
 
@@ -33,6 +35,10 @@ object Pills {
     var on = true
 
     fun say(text: String, secs: Double = 2.4) { if (on) now = Said(text, secs) }
+
+    /** Up next, which has a switch of its own; [drop] takes it down early. */
+    fun next(text: String, secs: Double) = Said(text, secs, next = true).also { now = it }
+    fun drop(said: Said) { if (now === said) now = null }
 }
 
 @Composable
@@ -41,19 +47,25 @@ fun PillHost(modifier: Modifier = Modifier) {
     var shown by remember { mutableStateOf<Pills.Said?>(null) }
     var visible by remember { mutableStateOf(false) }
     LaunchedEffect(said?.id) {
-        if (said == null) return@LaunchedEffect
+        if (said == null) { visible = false; return@LaunchedEffect }
         shown = said; visible = true
         delay((said.secs * 1000).toLong())
         visible = false
+        // Done with: left standing, it was shown again by the next screen built (after the sources question, or a restart of this one).
+        Pills.drop(said)
     }
     AnimatedVisibility(visible, modifier, enter = fadeIn() + slideInVertically { -it / 2 },
                        exit = fadeOut() + slideOutVertically { -it / 2 }) {
         val s = shown ?: return@AnimatedVisibility
         val shape = RoundedCornerShape(18.dp)
-        Box(Modifier.padding(top = 8.dp).heightIn(min = 36.dp).clip(shape).background(Color(0x59000000))
+        // Solid: it lies over Now Playing's buttons, which showed through the words.
+        Box(Modifier.padding(start = if (s.next) 52.dp else 16.dp, end = if (s.next) 52.dp else 16.dp, top = 8.dp)
+            .heightIn(min = 36.dp).clip(shape).background(Color(0xFF18181D))
+            .then(if (s.next) Modifier.clickable(onClickLabel = "Close") { Pills.drop(s) } else Modifier)
             .border(1.dp, Color(0x26FFFFFF), shape).padding(horizontal = 16.dp),
             contentAlignment = androidx.compose.ui.Alignment.Center) {
-            Text(s.text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(s.text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         }
     }
 }
@@ -94,7 +106,7 @@ class LineLoop {
         val a = markA
         return when {
             span != null -> { stop(); "Loop off" }
-            a == null -> { markA = pos; "A set — tap again at B" }
+            a == null -> { markA = pos; "A set, tap again at B" }
             pos > a + 0.3 -> { span = a to pos; markA = null; "Looping A–B" }
             else -> { markA = null; "Loop off" }
         }

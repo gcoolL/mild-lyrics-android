@@ -13,8 +13,23 @@ import lyrics.edit.repeatSource
 import lyrics.edit.rewriteLine
 import lyrics.edit.working
 
-/** One command: what it says, and what it does. */
-data class Cmd(val label: String, val danger: Boolean = false, val go: () -> Unit)
+/**
+ * One command: what it says, and what it does. [group] is the heading it is
+ * listed under in a sheet; [quick] is its short name when it is one of the
+ * sheet's four big keys at the top.
+ */
+data class Cmd(val label: String, val danger: Boolean = false, val group: String = "", val quick: String? = null,
+               val go: () -> Unit)
+
+/** The line sheet's group for its text: shown as the text field, not as a row. */
+const val TEXT = "Text"
+
+/** A heading and the commands under it: one card of rows in a sheet. */
+data class CmdGroup(val title: String, val items: List<Cmd>)
+
+/** [cmds] as cards, in the order their groups first appear. Quick keys are left out of the cards. */
+fun grouped(cmds: List<Cmd>): List<CmdGroup> =
+    cmds.filter { it.quick == null }.groupBy { it.group }.map { (g, xs) -> CmdGroup(g, xs) }
 
 /** What a command may ask the screen to open: a prompt, a dialogue. */
 sealed interface Ask {
@@ -25,6 +40,7 @@ sealed interface Ask {
     data object AutoSplit : Ask
     data class Split(val line: Int, val voice: Int, val word: Int) : Ask
     data object Settings : Ask
+    data class Confirm(val title: String, val hint: String, val ok: String, val go: () -> Unit) : Ask
 }
 
 /**
@@ -59,54 +75,55 @@ class Commands(private val s: EditorState, private val t: Transport, private val
         val wi = wordOf(c)
         val run = words[wi]
         val out = mutableListOf<Cmd>()
-        out += Cmd("Edit text…") {
+        out += Cmd("Edit text…", group = "Text", quick = "Edit text…") {
             ask(Ask.Words("Edit syllable", "A space makes two words; its time is shared out between them.", syl.text) { txt ->
                 s.perform { Ops.setText(it, line, voice, k, txt) }
             })
         }
-        out += Cmd("Play from here") { play(syl.start ?: s.doc.lines[line].span().first) }
-        out += Cmd(if (run.size > 1) "Cut this word again into syllables" else "Cut this word into syllables") {
+        if (syl.timed) out += Cmd(if (run.size > 1) "Play this syllable alone" else "Play this word alone", group = "Times") { s.hearAlone(c, t) }
+        out += Cmd("Play from here", group = "Times", quick = "Play from here") { play(syl.start ?: s.doc.lines[line].span().first) }
+        out += Cmd(if (run.size > 1) "Cut this word again into syllables" else "Cut this word into syllables", group = "Syllables") {
             s.perform { Ops.syllabify(it, line, voice, listOf(wi), resplit = true) }
         }
-        out += Cmd("Split this word…") { ask(Ask.Split(line, voice, wi)) }
-        if (k + 1 < g.syls.size && syl.part) out += Cmd("Merge with the next syllable") {
+        out += Cmd("Split this word…", group = "Syllables", quick = "Split…") { ask(Ask.Split(line, voice, wi)) }
+        if (k + 1 < g.syls.size && syl.part) out += Cmd("Merge with the next syllable", group = "Syllables") {
             s.perform { Ops.mergeSyllables(it, line, voice, k, k + 1) }
         }
         if (wi + 1 < words.size) {
-            out += Cmd("Join with the next word") { s.perform { Ops.joinWords(it, line, voice, wi) } }
-            out += Cmd("Time as one with the next word") { s.perform { Ops.joinAsOne(it, line, voice, wi) } }
+            out += Cmd("Join with the next word", group = "Words") { s.perform { Ops.joinWords(it, line, voice, wi) } }
+            out += Cmd("Time as one with the next word", group = "Words") { s.perform { Ops.joinAsOne(it, line, voice, wi) } }
         }
-        if (syl.part) out += Cmd("Break the word after this syllable") { s.perform { Ops.endWord(it, line, voice, k) } }
-        out += Cmd("Insert a word before") {
+        if (syl.part) out += Cmd("Break the word after this syllable", group = "Syllables") { s.perform { Ops.endWord(it, line, voice, k) } }
+        out += Cmd("Insert a word before…", group = "Words") {
             ask(Ask.Words("Insert a word", "Goes in before “${g.wordText(run)}”, untimed.", "") { txt ->
                 s.perform { d -> Ops.insertSyllable(d, line, voice, run.first(), txt.ifBlank { "word" }) }
             })
         }
-        out += Cmd("Insert a word after") {
+        out += Cmd("Insert a word after…", group = "Words") {
             ask(Ask.Words("Insert a word", "Goes in after “${g.wordText(run)}”, untimed.", "") { txt ->
                 s.perform { d -> Ops.insertSyllable(d, line, voice, run.last() + 1, txt.ifBlank { "word" }) }
             })
         }
-        if (syl.timed) out += Cmd("Clear this word's times") { s.perform { Ops.untime(it, line, voice, run) } }
-        if (run.size > 1) out += Cmd("Delete this syllable", danger = true) { s.perform { Ops.deleteSyllables(it, line, voice, k, k) } }
-        out += Cmd("Delete this word", danger = true) { s.perform { Ops.deleteWords(it, listOf(Pick(line, voice, wi))) } }
+        if (syl.timed) out += Cmd("Clear this word's times", group = "Times") { s.perform { Ops.untime(it, line, voice, run) } }
+        if (run.size > 1) out += Cmd("Delete this syllable", danger = true, group = "Times") { s.perform { Ops.deleteSyllables(it, line, voice, k, k) } }
+        out += Cmd("Delete this word", danger = true, group = "Times", quick = "Delete word") { s.perform { Ops.deleteWords(it, listOf(Pick(line, voice, wi))) } }
         if (voice == 0) {
-            if (line > 0 && wi == 0) out += Cmd("Move the word up a line") { s.perform { Ops.moveWord(it, line, voice, wi, -1) } }
-            if (line + 1 < s.doc.lines.size && wi == words.size - 1) out += Cmd("Move the word down a line") { s.perform { Ops.moveWord(it, line, voice, wi, 1) } }
-            if (wi > 0) out += Cmd("Split the line here") { s.perform { Ops.splitLine(it, line, wi) } }
-            out += Cmd("From here on is a backing vocal") { s.perform { Ops.toBackground(it, line, k, g.syls.size - 1) } }
-            if (line > 0) out += Cmd("Make this line an ad-lib of the line above") { s.perform { Ops.toBacking(it, line, 0, line - 1) } }
-            if (line + 1 < s.doc.lines.size) out += Cmd("Make it an ad-lib of the line below") { s.perform { Ops.toBacking(it, line, 0, line + 1) } }
+            if (line > 0 && wi == 0) out += Cmd("Move the word up a line", group = "Line and voices") { s.perform { Ops.moveWord(it, line, voice, wi, -1) } }
+            if (line + 1 < s.doc.lines.size && wi == words.size - 1) out += Cmd("Move the word down a line", group = "Line and voices") { s.perform { Ops.moveWord(it, line, voice, wi, 1) } }
+            if (wi > 0) out += Cmd("Split the line here", group = "Line and voices") { s.perform { Ops.splitLine(it, line, wi) } }
+            out += Cmd("From here on is a backing vocal", group = "Line and voices") { s.perform { Ops.toBackground(it, line, k, g.syls.size - 1) } }
+            if (line > 0) out += Cmd("Make this line an ad-lib of the line above", group = "Line and voices") { s.perform { Ops.toBacking(it, line, 0, line - 1) } }
+            if (line + 1 < s.doc.lines.size) out += Cmd("Make it an ad-lib of the line below", group = "Line and voices") { s.perform { Ops.toBacking(it, line, 0, line + 1) } }
         } else {
-            if (line > 0) out += Cmd("Move this ad-lib to the line above") { s.perform { Ops.moveBacking(it, line, voice, line - 1) } }
-            if (line + 1 < s.doc.lines.size) out += Cmd("Move this ad-lib to the line below") { s.perform { Ops.moveBacking(it, line, voice, line + 1) } }
+            if (line > 0) out += Cmd("Move this ad-lib to the line above", group = "Line and voices") { s.perform { Ops.moveBacking(it, line, voice, line - 1) } }
+            if (line + 1 < s.doc.lines.size) out += Cmd("Move this ad-lib to the line below", group = "Line and voices") { s.perform { Ops.moveBacking(it, line, voice, line + 1) } }
             val n = s.doc.lines[line].bg.size
-            if (voice > 1) out += Cmd("Move it up among this line's ad-libs") { s.perform { Ops.moveBacking(it, line, voice, line, voice - 2) } }
-            if (voice < n) out += Cmd("Move it down among them") { s.perform { Ops.moveBacking(it, line, voice, line, voice) } }
-            out += Cmd("Give it a line of its own") { s.perform { Ops.splitOffBacking(it, line, voice) } }
-            out += Cmd("Make it an ordinary line") { s.perform { Ops.adlibToLine(it, line, voice) } }
-            if (g.syls.any { ';' in it.text }) out += Cmd("Split it at the ; into separate ad-libs") { s.perform { Ops.splitBackingOn(it, line, voice) } }
-            out += Cmd("Fold this backing vocal into the lead") { s.perform { Ops.toLead(it, line, voice - 1) } }
+            if (voice > 1) out += Cmd("Move it up among this line's ad-libs", group = "Line and voices") { s.perform { Ops.moveBacking(it, line, voice, line, voice - 2) } }
+            if (voice < n) out += Cmd("Move it down among them", group = "Line and voices") { s.perform { Ops.moveBacking(it, line, voice, line, voice) } }
+            out += Cmd("Give it a line of its own", group = "Line and voices") { s.perform { Ops.splitOffBacking(it, line, voice) } }
+            out += Cmd("Make it an ordinary line", group = "Line and voices") { s.perform { Ops.adlibToLine(it, line, voice) } }
+            if (g.syls.any { ';' in it.text }) out += Cmd("Split it at the ; into separate ad-libs", group = "Line and voices") { s.perform { Ops.splitBackingOn(it, line, voice) } }
+            out += Cmd("Fold this backing vocal into the lead", group = "Line and voices") { s.perform { Ops.toLead(it, line, voice - 1) } }
         }
         return out
     }
@@ -118,17 +135,17 @@ class Commands(private val s: EditorState, private val t: Transport, private val
         val n = p.size
         val done = { s.picks = emptySet() }
         return listOf(
-            Cmd("Cut these $n words into syllables") {
+            Cmd("Cut these $n words into syllables", group = "Words") {
                 s.perform { d ->
                     var k = 0
                     for ((lv, ps) in p.groupBy { it.line to it.voice }) if (Ops.syllabify(d, lv.first, lv.second, ps.map { it.word }, resplit = true) != null) k++
                     if (k > 0) "cut the picked words in $k voice(s)" else null
                 }
             },
-            Cmd("Join these $n words") { s.perform { Ops.joinRun(it, p) }; done() },
-            Cmd("Time these $n words as one") { s.perform { Ops.joinRunAsOne(it, p) }; done() },
-            Cmd("Break the picked words apart") { s.perform { Ops.breakWords(it, p) }; done() },
-            Cmd("Clear the times of these $n words") {
+            Cmd("Join these $n words", group = "Words", quick = "Join") { s.perform { Ops.joinRun(it, p) }; done() },
+            Cmd("Time these $n words as one", group = "Words", quick = "Time as one") { s.perform { Ops.joinRunAsOne(it, p) }; done() },
+            Cmd("Break the picked words apart", group = "Words") { s.perform { Ops.breakWords(it, p) }; done() },
+            Cmd("Clear the times of these $n words", group = "Words", quick = "Clear times") {
                 s.perform { d ->
                     var hit = 0
                     for (q in p.sortedWith(compareBy({ -it.line }, { -it.voice }, { -it.word }))) {
@@ -139,8 +156,8 @@ class Commands(private val s: EditorState, private val t: Transport, private val
                     if (hit > 0) "forgot the times of $hit words" else null
                 }
             },
-            Cmd("Delete these $n words", danger = true) { s.perform { Ops.deleteWords(it, p) }; done() },
-            Cmd("Unpick them") { done() },
+            Cmd("Delete these $n words", danger = true, group = "Words", quick = "Delete") { s.perform { Ops.deleteWords(it, p) }; done() },
+            Cmd("Unpick them", group = "Words") { done() },
         )
     }
 
@@ -150,147 +167,175 @@ class Commands(private val s: EditorState, private val t: Transport, private val
         val ln = s.doc.lines.getOrNull(i) ?: return emptyList()
         val w = s.doc.working()
         val out = mutableListOf<Cmd>()
-        out += Cmd("Play from this line") { play(ln.span().first) }
-        out += Cmd("Rewrite the line…") {
+        out += Cmd("Play from this line", group = "Play", quick = "Play from here") { play(ln.span().first) }
+        out += Cmd("Rewrite the line…", group = TEXT) {
             ask(Ask.Words("Line ${i + 1}", "Words still there keep their times; > for the duet voice, (brackets) for ad-libs.",
                 lyrics.document.asText(lyrics.document.Doc(listOf(ln)))) { txt -> s.perform { Ops.rewriteLine(it, i, txt) } })
         }
-        out += Cmd("Select") { s.toggleSelect(i, 0) }
-        out += Cmd("Insert a line below") {
+        out += Cmd("Select", group = "Order") { s.toggleSelect(i, 0) }
+        out += Cmd("Insert a line below…", group = "Order") {
             ask(Ask.Words("New line", "Goes in under line ${i + 1}, untimed.", "") { txt ->
                 if (txt.isNotBlank()) s.perform { Ops.insertLine(it, i + 1, txt) }
             })
         }
-        out += Cmd("Add an ad-lib") {
+        out += Cmd("Add an ad-lib…", group = "Voices", quick = "Add an ad-lib") {
             ask(Ask.Words("New ad-lib", "A backing vocal under line ${i + 1}.", "") { txt ->
                 if (txt.isNotBlank()) s.perform { Ops.insertAdlib(it, i, txt) }
             })
         }
-        if (repeatSource(w, i) != null) out += Cmd("Copy the times from line ${repeatSource(w, i)!! + 1}") {
+        if (repeatSource(w, i) != null) out += Cmd("Copy the times from line ${repeatSource(w, i)!! + 1}", group = "Timing") {
             s.perform { d ->
                 Ops.fillFromRepeat(d, i) ?: run { s.said = "tap its first word first, then this"; null }
             }
         }
         val runs = ln.lead.words()
         if (runs.size > 1 && ln.lead.syls[runs[0][0]].timed && runs.drop(1).none { ln.lead.syls[it[0]].timed })
-            out += Cmd("Time the rest from the first word") { s.perform { Ops.fromFirst(it, i, 0) } }
+            out += Cmd("Time the rest from the first word", group = "Timing") { s.perform { Ops.fromFirst(it, i, 0) } }
         if (ln.span().first != null) {
-            out += Cmd("Spread the line's time over its syllables") { s.perform { Ops.spread(it, i, 0) } }
-            out += Cmd("Close gaps between its words") { s.perform { Ops.fillGaps(it, listOf(Row(i))) } }
+            out += Cmd("Spread the line's time over its syllables", group = "Timing") { s.perform { Ops.spread(it, i, 0) } }
+            out += Cmd("Close gaps between its words", group = "Timing") { s.perform { Ops.fillGaps(it, listOf(Row(i))) } }
         }
         if (inlineAdlibs(w, i).isNotEmpty()) {
-            out += Cmd("Take the (bracketed) words out as one ad-lib") { s.perform { Ops.gatherAdlibs(it, i, "gather") } }
-            out += Cmd("…as separate ad-libs") { s.perform { Ops.gatherAdlibs(it, i, "separate") } }
+            out += Cmd("Take the (bracketed) words out as one ad-lib", group = "Voices") { s.perform { Ops.gatherAdlibs(it, i, "gather") } }
+            out += Cmd("…as separate ad-libs", group = "Voices") { s.perform { Ops.gatherAdlibs(it, i, "separate") } }
         }
-        out += Cmd(if (ln.agent == "v1") "Make it the duet voice" else "Make it the main voice") {
+        out += Cmd(if (ln.agent == "v1") "Make it the duet voice" else "Make it the main voice", group = "Voices") {
             s.perform { Ops.setAgent(it, listOf(i), if (ln.agent == "v1") "v2" else "v1") }
         }
-        if (i + 1 < s.doc.lines.size) out += Cmd("Merge with the next line") { s.perform { Ops.mergeLines(it, i, 2) } }
-        if (i > 0) out += Cmd("Make it an ad-lib of the line above") { s.perform { Ops.toBacking(it, i, 0, i - 1) } }
-        if (i > 0) out += Cmd("Move up") { s.perform { Ops.moveLines(it, listOf(i), -1) } }
-        if (i + 1 < s.doc.lines.size) out += Cmd("Move down") { s.perform { Ops.moveLines(it, listOf(i), 1) } }
-        out += Cmd("Duplicate") { s.perform { Ops.duplicateLines(it, listOf(i)) } }
-        if (ln.span().first != null) out += Cmd("Clear its times") { s.perform { Ops.clearTimes(it, listOf(Row(i))) } }
-        out += Cmd("Delete the line", danger = true) { s.perform { Ops.deleteLines(it, listOf(i)) } }
+        if (i + 1 < s.doc.lines.size) out += Cmd("Merge with the next line", group = "Order") { s.perform { Ops.mergeLines(it, i, 2) } }
+        if (i > 0) out += Cmd("Make it an ad-lib of the line above", group = "Voices") { s.perform { Ops.toBacking(it, i, 0, i - 1) } }
+        if (i > 0) out += Cmd("Move up", group = "Order") { s.perform { Ops.moveLines(it, listOf(i), -1) } }
+        if (i + 1 < s.doc.lines.size) out += Cmd("Move down", group = "Order") { s.perform { Ops.moveLines(it, listOf(i), 1) } }
+        out += Cmd("Duplicate", group = "Order", quick = "Duplicate") { s.perform { Ops.duplicateLines(it, listOf(i)) } }
+        if (ln.span().first != null) out += Cmd("Clear its times", group = "Timing") { s.perform { Ops.clearTimes(it, listOf(Row(i))) } }
+        out += Cmd("Delete the line", danger = true, group = "Order", quick = "Delete line") { s.perform { Ops.deleteLines(it, listOf(i)) } }
         return out
     }
 
     // ------------------------------------------------------ the toolbar menus
 
-    fun lines(): List<Pair<String, () -> Unit>> = buildList {
+    fun lines(): List<Cmd> = buildList {
         val c = cur
-        if (c != null && c.second == 0) add("Split at the cursor" to { s.perform { Ops.splitLine(it, c.first, wordOf(c)) } })
-        add("Merge" to {
+        if (c != null && c.second == 0) add(Cmd("Split at the cursor") { s.perform { Ops.splitLine(it, c.first, wordOf(c)) } })
+        add(Cmd("Merge") {
             val ls = lines
             if (ls.size > 1) s.perform { Ops.mergeRuns(it, ls) } else if (ls.size == 1) s.perform { Ops.mergeLines(it, ls[0], 2) }
             s.selected = emptySet()
         })
-        add("Insert a line" to {
+        add(Cmd("Insert a line") {
             val at = (lines.maxOrNull() ?: -1) + 1
             ask(Ask.Words("New line", "Goes in at line ${at + 1}, untimed.", "") { txt ->
                 if (txt.isNotBlank()) s.perform { Ops.insertLine(it, at, txt) }
             })
         })
-        add("Duplicate" to { s.perform { Ops.duplicateRows(it, rows) }; s.selected = emptySet() })
-        add("Move up ↑" to { s.perform { Ops.moveRows(it, rows, -1) } })
-        add("Move down ↓" to { s.perform { Ops.moveRows(it, rows, 1) } })
-        add("Delete" to { s.perform { Ops.deleteRows(it, rows) }; s.selected = emptySet() })
-        add("Select every line" to { s.selected = s.doc.lines.indices.map { it to 0 }.toSet() })
+        add(Cmd("Duplicate") { s.perform { Ops.duplicateRows(it, rows) }; s.selected = emptySet() })
+        add(Cmd("Move up ↑") { s.perform { Ops.moveRows(it, rows, -1) } })
+        add(Cmd("Move down ↓") { s.perform { Ops.moveRows(it, rows, 1) } })
+        add(Cmd("Delete") { s.perform { Ops.deleteRows(it, rows) }; s.selected = emptySet() })
+        add(Cmd("Select every line") { s.selected = s.doc.lines.indices.map { it to 0 }.toSet() })
     }
 
-    fun words(): List<Pair<String, () -> Unit>> = buildList {
-        add("Auto split…" to { ask(Ask.AutoSplit) })
+    fun words(): List<Cmd> = buildList {
+        add(Cmd("Auto split…") { ask(Ask.AutoSplit) })
         val c = cur
         if (c != null) {
             val wi = wordOf(c)
-            add("Split word…" to { ask(Ask.Split(c.first, c.second, wi)) })
-            add("Merge syllables" to { s.perform { Ops.mergeSyllables(it, c.first, c.second, c.third, c.third + 1) } })
-            add("Join words" to { s.perform { Ops.joinWords(it, c.first, c.second, wi) } })
-            add("Break word" to { s.perform { Ops.endWord(it, c.first, c.second, c.third) } })
-            add("Time as one" to { s.perform { Ops.joinAsOne(it, c.first, c.second, wi) } })
+            add(Cmd("Split word…") { ask(Ask.Split(c.first, c.second, wi)) })
+            add(Cmd("Merge syllables") { s.perform { Ops.mergeSyllables(it, c.first, c.second, c.third, c.third + 1) } })
+            add(Cmd("Join words") { s.perform { Ops.joinWords(it, c.first, c.second, wi) } })
+            add(Cmd("Break word") { s.perform { Ops.endWord(it, c.first, c.second, c.third) } })
+            add(Cmd("Time as one") { s.perform { Ops.joinAsOne(it, c.first, c.second, wi) } })
         }
-        add("Syllabify the selected lines" to {
+        add(Cmd("Syllabify the selected lines") {
             val rs = rows
             s.perform { d ->
                 val n = rs.count { r -> Ops.syllabify(d, r.line, r.voice ?: 0) != null }
                 if (n > 0) "split words on $n row(s)" else null
             }
         })
-        add("Attach punctuation" to { s.perform { Ops.absorbMarks(it) } })
+        add(Cmd("Attach punctuation") { s.perform { Ops.absorbMarks(it) } })
     }
 
-    fun voices(): List<Pair<String, () -> Unit>> = buildList {
+    fun voices(): List<Cmd> = buildList {
         val c = cur
-        if (c != null && c.second == 0) add("Make backing (from the cursor on)" to {
+        if (c != null && c.second == 0) add(Cmd("Make backing (from the cursor on)") {
             val n = s.doc.lines[c.first].lead.syls.size
             s.perform { Ops.toBackground(it, c.first, c.third, n - 1) }
         })
-        add("Make lead" to { s.perform { Ops.toLeads(it, lines.map { Row(it) }) } })
-        add("Main / duet" to {
+        add(Cmd("Make lead") { s.perform { Ops.toLeads(it, lines.map { Row(it) }) } })
+        add(Cmd("Main / duet") {
             val ls = lines
             val duet = ls.all { s.doc.lines.getOrNull(it)?.agent == "v1" }
             s.perform { Ops.setAgent(it, ls, if (duet) "v2" else "v1") }
         })
-        add("Find ad-libs" to { s.perform { Ops.gatherAllAdlibs(it) } })
-        add("Swap voices" to { s.perform { d -> Ops.swapAgents(d, s.selectedLines.ifEmpty { null }) } })
+        add(Cmd("Find ad-libs") { s.perform { Ops.gatherAllAdlibs(it) } })
+        add(Cmd("Swap voices") { s.perform { d -> Ops.swapAgents(d, s.selectedLines.ifEmpty { null }) } })
     }
 
-    fun timing(): List<Pair<String, () -> Unit>> = buildList {
-        add("Clear" to { s.perform { Ops.clearTimes(it, rows) } })
-        add("Copy from repeat" to {
+    fun timing(): List<Cmd> = buildList {
+        add(Cmd("Clear") { s.perform { Ops.clearTimes(it, rows) } })
+        add(Cmd("Copy from repeat") {
             val ls = lines
             s.perform { d ->
                 val said = ls.mapNotNull { Ops.fillFromRepeat(d, it) }
                 when {
                     said.size == 1 -> said[0]
                     said.isNotEmpty() -> "${said.size} lines timed from earlier repeats"
-                    else -> { s.said = "nothing repeats a timed line here — or tap its first word first"; null }
+                    else -> { s.said = "no earlier repeat with times"; null }
                 }
             }
         })
-        add("Time from first word" to { val ls = lines; s.perform { d -> ls.mapNotNull { Ops.fromFirst(d, it, 0) }.firstOrNull() } })
-        add("Spread" to { s.perform { Ops.spreadRows(it, rows) } })
-        add("Close gaps" to {
+        add(Cmd("Time from first word") { val ls = lines; s.perform { d -> ls.mapNotNull { Ops.fromFirst(d, it, 0) }.firstOrNull() } })
+        add(Cmd("Spread") { s.perform { Ops.spreadRows(it, rows) } })
+        add(Cmd("Close gaps") {
             val rs = s.selectedRows.ifEmpty { s.doc.lines.indices.map { Row(it) } }
             s.perform { Ops.fillGaps(it, rs) }
         })
-        add("Tidy ends" to { s.perform { Ops.snapLineEnds(it) } })
-        add("Offset…" to { ask(Ask.Offset) })
+        add(Cmd("Tidy ends") { s.perform { Ops.snapLineEnds(it) } })
+        add(Cmd("Offset…") { ask(Ask.Offset) })
     }
 
-    fun drag(): List<Pair<String, () -> Unit>> = buildList {
-        add("Play the row" to { s.replay(t) })
-        add("Skip it" to { s.skipRow() })
-        add("Previous row" to { s.armBy(-1) })
-        add("Next row" to { s.armBy(1) })
+    fun drag(): List<Cmd> = buildList {
+        add(Cmd("Play the row") { s.replay(t) })
+        add(Cmd("Skip it") { s.skipRow() })
+        add(Cmd("Previous row") { s.armBy(-1) })
+        add(Cmd("Next row") { s.armBy(1) })
     }
 
-    fun file(): List<Pair<String, () -> Unit>> = listOf(
-        "Song info…" to { ask(Ask.Info) },
-        "Edit as text…" to { ask(Ask.AsText) },
-        "Find and replace…" to { s.finding = true },
-        "Timing settings…" to { ask(Ask.Settings) },
+    fun file(): List<Cmd> = listOf(
+        Cmd("Song info…") { ask(Ask.Info) },
+        Cmd("Edit as text…") { ask(Ask.AsText) },
+        Cmd("Find and replace…") { s.finding = true },
     )
+
+    /** What can be done to the selected rows: the selection bar's "More…". */
+    fun selection(): List<Cmd> = buildList {
+        val rs = s.selectedRows
+        val ls = s.selectedLines
+        val clear = { s.selected = emptySet() }
+        if (ls.size > 1) add(Cmd("Merge", group = "Lines", quick = "Merge") { s.perform { Ops.mergeRuns(it, ls) }; clear() })
+        add(Cmd("Duplicate", group = "Lines", quick = "Duplicate") { s.perform { Ops.duplicateRows(it, rs) }; clear() })
+        add(Cmd("Move up", group = "Lines") { s.perform { Ops.moveRows(it, rs, -1) } })
+        add(Cmd("Move down", group = "Lines") { s.perform { Ops.moveRows(it, rs, 1) } })
+        add(Cmd("Select every line", group = "Lines") { s.selected = s.doc.lines.indices.map { it to 0 }.toSet() })
+        add(Cmd("Spread", group = "Timing") { s.perform { Ops.spreadRows(it, rs) } })
+        add(Cmd("Clear times", group = "Timing", quick = "Clear times") { s.perform { Ops.clearTimes(it, rs) } })
+        add(Cmd("Offset…", group = "Timing") { ask(Ask.Offset) })
+        add(Cmd("Main / duet", group = "Voices") { s.perform { d -> Ops.swapAgents(d, ls) } })
+        if (rs.all { it.voice == 0 }) {
+            add(Cmd("Ad-lib of line above", group = "Voices") { s.perform { Ops.linesToBacking(it, rs, -1) }; clear() })
+            add(Cmd("Take ad-lib into lead", group = "Voices") { s.perform { Ops.toLeads(it, rs) } })
+        } else {
+            add(Cmd("Make ordinary line", group = "Voices") { s.perform { Ops.adlibsToLines(it, rs) }; clear() })
+            add(Cmd("Own row", group = "Voices") { s.perform { Ops.splitOffBackings(it, rs) }; clear() })
+        }
+        add(Cmd("Delete", danger = true, group = "Lines", quick = "Delete") { s.perform { Ops.deleteRows(it, rs) }; clear() })
+    }
+
+    /** The nudges the old Timing toolbar had, first in the ⋯ sheet's Timing group. */
+    fun nudges(): List<Cmd> = listOf(-0.05, -0.01, 0.01, 0.05).map { d ->
+        Cmd("%+.2fs".format(java.util.Locale.ROOT, d).replace("-", "−")) { shift(d) }
+    }
 
     /** Shift [rows] (or the cursor's row) by [delta]. */
     fun shift(delta: Double) {

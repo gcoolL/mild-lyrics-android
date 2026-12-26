@@ -15,6 +15,8 @@ import lyrics.document.lineText
  */
 
 const val QQ_SEARCH = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
+/** The search QQ's own player uses now; asked where the older one fails. */
+const val QQ_SEARCH_NOW = "https://u.y.qq.com/cgi-bin/musicu.fcg"
 const val QQ_DOWN = "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg"
 private const val QQ_TRIES = 3
 
@@ -27,8 +29,6 @@ private const val WS = " \\t\\n\\u000b\\u000c\\r\\u00a0\\u2000-\\u200a\\u3000"
 private val QRC_CDATA = Regex("<(contentroma|content)\\b[^>]*>\\s*<!\\[CDATA\\[(.*?)]]>",
                               RegexOption.DOT_MATCHES_ALL)
 private val QRC_BODY = Regex("LyricContent=\"(.*)\"\\s*/>", RegexOption.DOT_MATCHES_ALL)
-private val QRC_LINE = Regex("^\\[(\\d+),(\\d+)]")
-private val QRC_STAMP = Regex("\\((\\d+),(\\d+)\\)")
 private val QRC_TAIL = Regex("^~+[$WS]*end[$WS]*~+$", RegexOption.IGNORE_CASE)
 
 private val QQ_CREDIT = Regex(
@@ -104,71 +104,8 @@ internal fun qrcParts(raw: ByteArray?): Map<String, String> {
  * The words are read BETWEEN the stamps rather than matched as tokens of their
  * own, because a lyric may open a bracket the pattern would eat.
  */
-internal fun qrcItems(text: String?): Pair<List<JsonObject>, List<String>> {
-    val items = mutableListOf<JsonObject>()
-    val wrote = mutableListOf<String>()
-
-    for (raw in (text ?: "").lines()) {
-        val m = QRC_LINE.find(raw) ?: continue
-        val toks = mutableListOf<Triple<String, Long, Long>>()
-        var at = m.range.last + 1
-        for (stamp in QRC_STAMP.findAll(raw, at)) {
-            toks.add(Triple(raw.substring(at, stamp.range.first),
-                            stamp.groupValues[1].toLong(), stamp.groupValues[2].toLong()))
-            at = stamp.range.last + 1
-        }
-        if (toks.isEmpty()) continue
-
-        val body = toks.joinToString("") { it.first }.trim()
-        if (body.isEmpty() || QRC_TAIL.containsMatchIn(body) ||
-            neCredit(body) || QQ_CREDIT.containsMatchIn(body)
-        ) {
-            neWrote(body)?.let { said ->
-                for (name in creditNames(said)) {
-                    val n = name.trim()
-                    if (n.isNotEmpty() && n !in wrote) wrote.add(n)
-                }
-            }
-            continue
-        }
-
-        val start = m.groupValues[1].toDouble() / 1000.0
-        val length = m.groupValues[2].toDouble() / 1000.0
-        val syls = mutableListOf<Syl>()
-        for ((word, atMs, dur) in toks) {
-            val got = word.trimEnd()
-            if (got.isEmpty()) {
-                if (syls.isNotEmpty()) syls[syls.size - 1] = syls.last().copy(part = false)
-                continue
-            }
-            val s = atMs / 1000.0
-            syls.add(Syl(got, s, s + dur / 1000.0, word == got))
-        }
-        if (syls.isEmpty()) continue
-
-        var (lead, bg) = splitBacking(syls)
-        if (lead.isEmpty()) { lead = syls; bg = emptyList() }
-        val leadList = lead.toMutableList()
-        leadList[leadList.size - 1] = leadList.last().copy(part = false)
-
-        val end = maxOf(start + length, leadList.last().end,
-            bg.maxOfOrNull { it["EndTime"]!!.jsonPrimitive.double } ?: Double.NEGATIVE_INFINITY)
-
-        items.add(buildJsonObject {
-            put("Text", run {
-                val sb = StringBuilder()
-                for (s in leadList) if (s.part) sb.append(s.text) else sb.append(s.text.trim()).append(' ')
-                sb.toString().trim()
-            })
-            put("StartTime", start); put("EndTime", end)
-            put("Lead", buildJsonObject {
-                put("StartTime", start); put("EndTime", start + length)
-                put("Syllables", JsonArray(leadList.map { it.toJson() }))
-            })
-            if (bg.isNotEmpty()) put("Background", JsonArray(bg))
-        })
-    }
-    return items to wrote
+internal fun qrcItems(text: String?): Pair<List<JsonObject>, List<String>> = stampedItems(stampedRows(text, QRC)) { body ->
+    QRC_TAIL.containsMatchIn(body) || neCredit(body) || QQ_CREDIT.containsMatchIn(body)
 }
 
 /**
@@ -230,16 +167,64 @@ internal fun qqDoc(parts: Map<String, String>, name: String, artist: String): Js
     }
 }
 
+/** How long each search is left alone once it failed: the old one took 6 s to say HTTP 500, on every song. */
+private val QQ_REST_MS = mapOf(QQ_SEARCH to 600_000L, QQ_SEARCH_NOW to 120_000L)
+private val qqRests = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+
+/** Ask QQ's searches again at once: a reload by hand. */
+fun qqRested() = qqRests.clear()
+
+/** (answer, "") from one of QQ's searches, or (null, why) where it failed or still rests; why is "" too for a dropped walk. */
+private fun qqAsk(http: Http, search: String, tail: String = "", body: JsonObject? = null): Pair<JsonObject?, String> {
+    qqRests[search]?.let { (until, why) -> if (System.currentTimeMillis() < until) return null to why }
+    val quiet = mapOf(QUIET to "1")
+    val r = (if (body == null) http.fetch(search + tail, quiet)
+             else http.post(search, body.toString().toByteArray(), headers = quiet)) ?: return null to ""
+    val got = if (r.status == 200) runCatching { Json.parseToJsonElement(r.body!!.decodeToString()) as? JsonObject }.getOrNull() else null
+    val said = if (body != null) got?.get("req") as? JsonObject else got
+    val code = (said?.get("code") as? JsonPrimitive)?.contentOrNull.orEmpty()
+    if (said != null && (code.isEmpty() || code == "0")) { qqRests.remove(search); return said to "" }
+    val why = when {
+        said != null -> "search answered code $code"
+        r.status == 200 -> "search answered nothing readable"
+        r.status == 0 -> r.header(QUIET) ?: "failed"
+        else -> "HTTP ${r.status}"
+    }
+    qqRests[search] = System.currentTimeMillis() + QQ_REST_MS.getValue(search) to why
+    return null to why
+}
+
+private fun JsonObject.under(vararg keys: String): JsonObject? =
+    keys.fold(this as JsonObject?) { o, k -> o?.get(k) as? JsonObject }
+
+/** QQ's search answer as the older search's rows; the source is only blamed where both searches fail. */
+private fun qqRows(title: String, artist: String, http: Http): List<JsonObject> {
+    val q = "$title $artist".trim()
+    val (old, why) = qqAsk(http, QQ_SEARCH, "?format=json&p=1&n=10&w=${esc(q)}&cr=1&t=0&aggr=1&lossless=0&flag_qc=0")
+    if (old != null) return (old.under("data", "song")?.get("list") as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
+    val (now, also) = qqAsk(http, QQ_SEARCH_NOW, body = buildJsonObject {
+        putJsonObject("comm") { put("ct", 19); put("cv", 1859); put("uin", "0") }
+        putJsonObject("req") {
+            put("module", "music.search.SearchCgiService"); put("method", "DoSearchForQQMusicDesktop")
+            putJsonObject("param") {
+                put("query", q); put("search_type", 0); put("num_per_page", 10); put("page_num", 1); put("grp", 1)
+            }
+        }
+    })
+    if (now == null) {
+        why.ifEmpty { also }.takeIf { it.isNotEmpty() }?.let(http::blame)
+        return emptyList()
+    }
+    return (now.under("data", "body", "song")?.get("list") as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty().map { r ->
+        JsonObject(mapOf("songid" to "id", "songname" to "name", "singer" to "singer", "interval" to "interval")
+            .mapNotNull { (to, from) -> r[from]?.let { to to it } }.toMap())
+    }
+}
+
 /** (id, the name and byline QQ files it under) for its likeliest copies. */
 internal fun qqHits(title: String, artist: String, want: Double, http: Http):
     List<Triple<Long, String, String>> {
-    val q = esc("$title $artist".trim())
-    val blob = http.get("$QQ_SEARCH?format=json&p=1&n=10&w=$q&cr=1&t=0&aggr=1&lossless=0&flag_qc=0",
-                        "application/json") ?: return emptyList()
-    val got = runCatching { Json.parseToJsonElement(blob.decodeToString()) as? JsonObject }
-        .getOrNull() ?: return emptyList()
-    val rows = (((got["data"] as? JsonObject)?.get("song") as? JsonObject)?.get("list") as? JsonArray)
-        ?.filterIsInstance<JsonObject>() ?: return emptyList()
+    val rows = qqRows(title, artist, http)
 
     // Ranked as the desktop's `_qq_hits`: lead, then a guest the hit credits
     // that we do not, then length, then a guest our title names that it lacks.

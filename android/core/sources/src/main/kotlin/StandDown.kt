@@ -98,7 +98,8 @@ internal fun reworded(donor: JsonObject?, base: JsonObject?): JsonObject? {
     if (told == 0) return donor
     val doc = payload(donor)
     val key = if (doc["Content"] is JsonArray) "Content" else "Lines"
-    return doc.edit(key to JsonArray(out))
+    // Spicy's words are in it now, where the base was Spicy's: kept to its terms too.
+    return doc.edit(key to JsonArray(out), *spicyStamp(base))
 }
 
 /**

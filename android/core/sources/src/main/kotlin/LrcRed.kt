@@ -59,7 +59,7 @@ private fun lrcredFetch(meta: Track, http: Http, store: Store, title: String, ar
         return false
     }
 
-    if (ask(if (isrc.isNotEmpty()) listOf(isrc) else appleSong(meta, http, store).first) ||
+    if (ask(if (isrc.isNotEmpty()) listOf(isrc) else appleSong(meta, http, store).isrcs) ||
         title.isEmpty() || artist.isEmpty()) return out
     if (want <= 0) want = 0.0
     val got = http.lrcredJson("$LRCRED_BASE/search.json?${qs("q" to "$title $artist")}")

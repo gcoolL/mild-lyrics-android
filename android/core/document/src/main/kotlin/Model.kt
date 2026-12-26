@@ -26,6 +26,8 @@ data class Syl(
     val start: Double? = null,
     val end: Double? = null,
     val part: Boolean = false,
+    /** How it is read in Latin letters, where the file says. */
+    val roman: String = "",
 ) {
     val timed: Boolean get() = start != null
 }
@@ -41,7 +43,13 @@ data class Syl(
 data class Group(
     val syls: List<Syl> = emptyList(),
     val leadIn: Boolean = false,
+    /** The whole voice's reading, where the file gives one its syllables do not already spell. */
+    val roman: String = "",
 ) {
+    /** The syllables' readings alone, joined the way the words are. */
+    fun romanOfSyls(): String =
+        if (syls.all { it.roman.isBlank() }) "" else joinReadings(syls.map { it.text }, syls.map { it.roman }, syls.map { it.part })
+
     fun text(): String {
         val out = StringBuilder()
         for (s in syls) {
@@ -119,4 +127,4 @@ data class Doc(
 }
 
 /** How far ahead of its lead a backing run has to start to be a lead-in. */
-const val BG_LEAD = 0.4
+const val BG_LEAD = 0.3

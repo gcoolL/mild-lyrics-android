@@ -1,5 +1,6 @@
 package lyrics.app
 
+import lyrics.document.writeWhole
 import android.content.ComponentName
 import android.content.Context
 import androidx.compose.runtime.getValue
@@ -15,6 +16,11 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import lyrics.player.*
 import java.util.concurrent.Executors
+
+private const val MUSIC = android.media.AudioManager.STREAM_MUSIC
+
+/** How far a song's key can be moved, in semitones. */
+const val KEY_MOST = 6
 
 /**
  * The built-in player, driven from the screens.
@@ -56,6 +62,15 @@ class Queue(private val context: Context) {
     /** What is queued after the current track, in PLAY order, for the screen. */
     var upNext by mutableStateOf<List<Track>>(emptyList())
         private set
+
+    /** The song that will follow by itself, or null: repeat one and "stop after this song" have none. */
+    var following by mutableStateOf<Track?>(null)
+        private set
+
+    /** Songs a listener suggested, by id (Listen along). */
+    private val guests = HashSet<Long>()
+    fun isGuest(id: Long) = id in guests
+    fun enqueueGuest(n: Named) { val t = trackFor(n); guests += t.id; enqueue(t, next = false) }
 
     /** The player's index for each row of [upNext]. */
     private var upNextAt: List<Int> = emptyList()
@@ -115,8 +130,16 @@ class Queue(private val context: Context) {
         upNext = after.map { trackFrom(c.getMediaItemAt(it)) }
         shuffling = c.shuffleModeEnabled
         repeat = c.repeatMode
+        following = when {
+            repeat == Player.REPEAT_MODE_ONE -> null
+            upNext.isNotEmpty() -> upNext.first()
+            repeat == Player.REPEAT_MODE_ALL -> order.firstOrNull()?.let { trackFrom(c.getMediaItemAt(it)) }
+            else -> null
+        }
         isPlayingState = c.isPlaying
         version++
+        Homes.look(playing, station)
+        Homes.look(following, station)
     }
 
     private fun trackFrom(item: MediaItem): Track {
@@ -168,10 +191,22 @@ class Queue(private val context: Context) {
     fun toggle() = whenReady { c -> if (c.isPlaying) c.pause() else { c.prepare(); c.play() } }
     fun setPlaying(on: Boolean) = whenReady { c -> if (on) { c.prepare(); c.play() } else c.pause() }
 
-    /** The player's own volume, 0..1 (Mild Connect's remote sets it). */
+    private val sound = context.getSystemService(android.media.AudioManager::class.java)
+
+    /**
+     * How loud it plays, 0..1, as a paired device sees and sets it (Mild Connect): the phone's media
+     * volume, the one its keys move, or the speaker's own while one plays. Not the player's: [Fader]
+     * writes that four times a second, so a volume set there was gone at once.
+     */
     var volume: Float
-        get() = controller?.volume ?: 1f
-        set(v) { controller?.volume = v.coerceIn(0f, 1f) }
+        get() = if (station.override != null) controller?.volume ?: 1f
+                else sound.getStreamVolume(MUSIC).toFloat() / sound.getStreamMaxVolume(MUSIC).coerceAtLeast(1)
+        set(v) {
+            val to = v.coerceIn(0f, 1f)
+            if (station.override != null) { controller?.volume = to; return }
+            val step = Math.round(to * sound.getStreamMaxVolume(MUSIC))
+            runCatching { sound.setStreamVolume(MUSIC, if (to > 0f) maxOf(1, step) else 0, 0) }
+        }
 
     /**
      * A song another device sent (Mild Connect) as a track: the phone's own file
@@ -198,7 +233,16 @@ class Queue(private val context: Context) {
     /** How fast it plays. The lyrics follow, because they follow the clock. */
     var rate: Float
         get() = controller?.playbackParameters?.speed ?: 1f
-        set(value) { controller?.setPlaybackSpeed(value.coerceIn(0.25f, 3.0f)) }
+        set(value) { tune(value.coerceIn(0.25f, 3.0f), songKey) }
+
+    /** The song's key, in semitones from its own: -6..6. Every new song starts at 0. */
+    var songKey: Int
+        get() = controller?.playbackParameters?.pitch?.let { Math.round(12 * Math.log(it.toDouble()) / Math.log(2.0)).toInt() } ?: 0
+        set(value) = tune(rate, value.coerceIn(-KEY_MOST, KEY_MOST))
+
+    private fun tune(speed: Float, key: Int) {
+        controller?.playbackParameters = androidx.media3.common.PlaybackParameters(speed, Math.pow(2.0, key / 12.0).toFloat())
+    }
 
     /**
      * The sleep timer (the desktop's `sleep_timer`): when it pauses, or 0;
@@ -323,7 +367,7 @@ class Queue(private val context: Context) {
         val a = org.json.JSONArray()
         for (e in earlier) a.put(org.json.JSONObject().put("ids", org.json.JSONArray(e.ids)).put("at", e.at)
             .put("pos", e.posMs).put("title", e.title).put("when", e.savedAt))
-        earlierFile.writeText(a.toString())
+        earlierFile.writeWhole(a.toString())
     }
 
     /**
@@ -476,8 +520,8 @@ class Queue(private val context: Context) {
         play(first, library = true)
     }
 
-    /** Play [list] from [at] -- a list, which ends; the radio does not take over. */
-    fun playList(list: List<Track>, at: Int = 0, shuffle: Boolean = false, here: Boolean = false) {
+    /** Play [list] from [at] -- a list, which ends; the radio does not take over. [auto]: the ones in it another device's autoplay added. */
+    fun playList(list: List<Track>, at: Int = 0, shuffle: Boolean = false, here: Boolean = false, auto: Set<Long> = emptySet()) {
         if (list.isEmpty()) return
         if (!here && elsewhere?.invoke(if (shuffle) list.shuffled() else list.drop(at.coerceIn(0, list.size - 1))) == true) return
         whenReady { c ->
@@ -486,6 +530,7 @@ class Queue(private val context: Context) {
             station.radioOn = false
             station.libraryRadio = false
             station.seed = null
+            station.auto.addAll(auto)
             // Shuffled by us, so the first song is a random one rather than
             // whatever happened to be first in the list.
             val items = if (shuffle) list.shuffled() else list
@@ -528,7 +573,8 @@ class Queue(private val context: Context) {
         val (ms, on) = station.live() ?: return r
         val moving = on && ms != liveMs
         liveMs = ms
-        return radioReading(r.copy(pos = ms / 1000.0, at = System.nanoTime() / 1e9, status = if (moving) "Playing" else "Paused"))
+        return radioReading(r.copy(pos = ms / 1000.0, at = System.nanoTime() / 1e9, status = if (moving) "Playing" else "Paused",
+                                   rate = rate.toDouble()))
     }
 
     fun position(): Double = (controller?.currentPosition ?: 0L) / 1000.0
@@ -537,6 +583,8 @@ class Queue(private val context: Context) {
 
     fun genres() = station.library.genres()
     fun playlists() = station.library.playlists()
+    /** The library's file of a song by its name, or null. */
+    fun fileOf(title: String, artist: String): Track? = station.fileOf(title, artist)
     fun byIds(ids: List<Long>) = ids.mapNotNull { station.trackOf(it) }
     /** A track's cover: the phone's album art, or the cover its stream came with. */
     fun artOf(track: Track): String? =
@@ -554,8 +602,10 @@ class Queue(private val context: Context) {
         }.orEmpty()
         return got.map { c ->
             val uri = AutoSources.watchUrl(c.yt)
-            streamedTrack(key = uri, title = c.title, artist = c.artist, album = c.album, length = c.length, uri = uri).also {
-                if (c.art.isNotEmpty()) station.streamArt[it.id] = c.art
+            val home = Homes.of(c.title, c.artist, c.album)
+            val art = home?.second ?: c.art
+            streamedTrack(key = uri, title = c.title, artist = c.artist, album = home?.first ?: c.album, length = c.length, uri = uri).also {
+                if (art.isNotEmpty()) station.streamArt[it.id] = art
                 station.streamed[it.id] = it
             }
         }
@@ -569,11 +619,18 @@ class Queue(private val context: Context) {
     /** Whether Mild Lyrics' own player has something going (so a pick plays here, as the desktop's "Auto" does). */
     val active: Boolean get() = controller?.let { it.isPlaying || (it.mediaItemCount > 0 && it.playbackState != Player.STATE_IDLE && it.playbackState != Player.STATE_ENDED) } == true
 
+    /** The library by title, made once for each reading of it: a playlist asks for every one of its songs. */
+    private var byTitle: Pair<List<Track>, Map<String, List<Track>>>? = null
+
     /** A library track with the same title and artist, or null. */
     fun localNamed(title: String, artist: String): Track? {
-        val t = title.trim().lowercase(); val a = artist.trim().lowercase()
-        return tracks.firstOrNull { it.title.trim().lowercase() == t && it.artist.trim().lowercase() == a }
-            ?: tracks.firstOrNull { it.title.trim().lowercase() == t && a.isNotEmpty() && it.artist.lowercase().contains(a.substringBefore(",").trim()) }
+        val all = tracks
+        val index = byTitle?.takeIf { it.first === all }?.second
+            ?: all.groupBy { it.title.trim().lowercase() }.also { byTitle = all to it }
+        val named = index[title.trim().lowercase()] ?: return null
+        val a = artist.trim().lowercase()
+        return named.firstOrNull { it.artist.trim().lowercase() == a }
+            ?: named.firstOrNull { a.isNotEmpty() && it.artist.lowercase().contains(a.substringBefore(",").trim()) }
     }
 
     /**
@@ -586,13 +643,17 @@ class Queue(private val context: Context) {
     }
 
     /** A song by name as something the queue can hold: the phone's file, else looked up when it plays. */
-    fun trackFor(n: Named): Track =
+    fun trackFor(n: Named): Track {
         localNamed(n.title, n.artist)?.takeIf {
             Station.credits(it.artist) + Station.featCredits(it.title) == Station.credits(n.artist) + Station.featCredits(n.title)
-        } ?: lyrics.player.streamedTrack(
-            key = "${lyrics.player.Station.FIND}${n.title}\u0001${n.artist}", title = n.title, artist = n.artist,
-            album = n.album, length = n.length, uri = "${lyrics.player.Station.FIND}${n.title}\u0001${n.artist}",
-        ).also { if (n.art.isNotEmpty()) station.streamArt[it.id] = n.art; station.streamed[it.id] = it }
+        }?.let { return it }
+        // The one upload it was added as, else whichever is found by its name.
+        val uri = n.stream.ifEmpty { "${lyrics.player.Station.FIND}${n.title}\u0001${n.artist}" }
+        val home = Homes.of(n.title, n.artist, n.album)
+        val art = home?.second ?: n.art
+        return lyrics.player.streamedTrack(key = uri, title = n.title, artist = n.artist, album = home?.first ?: n.album, length = n.length, uri = uri)
+            .also { if (art.isNotEmpty()) station.streamArt[it.id] = art; station.streamed[it.id] = it }
+    }
 
     /**
      * The desktop's "Add to queue": after what was queued by hand, ahead of
@@ -610,8 +671,29 @@ class Queue(private val context: Context) {
         sync()
     }
 
+    /** Several songs by name, after what was queued by hand. */
+    fun enqueueAll(list: List<Named>) = whenReady { c ->
+        val some = list.map { trackFor(it) }
+        if (some.isEmpty()) return@whenReady
+        if (c.mediaItemCount == 0) { playList(some); return@whenReady }
+        station.handPicked(some.map { it.id })
+        val order = station.playOrder(c)
+        val here = order.indexOf(c.currentMediaItemIndex).coerceAtLeast(0)
+        val after = order.drop(here + 1).lastOrNull { !station.auto.contains(c.getMediaItemAt(it).mediaId.toLongOrNull()) }
+            ?: c.currentMediaItemIndex
+        c.addMediaItems(after + 1, some.map { itemOf(it) })
+        sync()
+    }
+
     /** A song by name: what [playNamed] takes. */
-    data class Named(val title: String, val artist: String, val album: String = "", val length: Double = 0.0, val art: String = "")
+    data class Named(val title: String, val artist: String, val album: String = "", val length: Double = 0.0, val art: String = "",
+                     val stream: String = "")
+
+    /** Keep a streamed song's names and cover, so its row and the queue show them. */
+    fun know(track: Track, art: String) {
+        if (art.isNotEmpty()) station.streamArt[track.id] = art
+        station.streamed[track.id] = track
+    }
 
     /** Play a streamed search result. Resolved when it plays, not now. */
     fun playStreamed(track: Track) = play(track)

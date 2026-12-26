@@ -12,7 +12,7 @@ package lyrics.document
 private const val VOWELS = "aeiouyàáâäåèéêëìíîïòóôöøùúûüæœ"
 const val HYPHENS = "-‑–"
 private val DIGRAPHS = setOf("th", "ch", "sh", "ph", "wh", "gh", "ck", "qu")
-private const val OPENERS = "\"'(¿¡[“‘«"
+private const val OPENERS = "\"'(¿¡[“‘«「『（【〔〈《〝"
 private const val SAID_SYMBOLS = "$%#€£¥&"
 
 /** `word` as (punctuation in front, the word itself, punctuation after). */

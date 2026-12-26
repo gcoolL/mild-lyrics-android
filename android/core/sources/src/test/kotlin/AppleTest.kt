@@ -72,7 +72,7 @@ class AppleTest {
             put("lyricsUrl", "https://example.invalid/steal.ttml")
             put("timing_type", "word"); put("duration", 300.0)
         })
-        val picked = biniPick(rows, "Clocks", 300.0, checked = false)
+        val picked = biniPick(rows, "Clocks", 300.0, checked = false).first
         assertEquals("https://example.invalid/steal.ttml", picked,
             "the pick itself does not judge the host")
         // ...but the fetch does, and asks nothing.

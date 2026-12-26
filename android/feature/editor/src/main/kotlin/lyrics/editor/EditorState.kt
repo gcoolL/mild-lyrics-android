@@ -44,6 +44,10 @@ interface Transport {
     val live: Boolean
     /** Playback speed, where the player allows it; null where it does not. */
     fun rate(r: Float): Boolean = false
+    /** Play [from] to [to] alone and leave the song where it is. */
+    fun hear(from: Double, to: Double) {}
+    /** Seconds into what [hear] is playing, or null. */
+    fun heard(): Double? = null
 }
 
 /**
@@ -68,6 +72,8 @@ class EditorState(start: Doc, val title: String, val artist: String) {
     var armed by mutableStateOf<Pair<Int, Int>?>(nextToTime(start) ?: (0 to 0).takeIf { start.lines.isNotEmpty() })
     /** Which rows the tap keys walk. */
     var tapping by mutableStateOf(Tapping.BOTH)
+    /** Playback speed asked of the player (1 = as recorded). */
+    var speed by mutableStateOf(1f)
     /** Keep the list on the line being sung. */
     var follow by mutableStateOf(true)
     /** Time a repeat of an earlier line from its first tap. */
@@ -90,6 +96,27 @@ class EditorState(start: Doc, val title: String, val artist: String) {
     var tapLag by mutableStateOf(0.0)
     /** The time a tap or a drag stamps: the song's position less the tap lag. */
     fun stampAt(t: Transport) = maxOf(0.0, t.position() - tapLag)
+    /** The song's beats, lines behind the words, where its audio could be read. */
+    var beats by mutableStateOf(DoubleArray(0))
+    var showBeats by mutableStateOf(true)
+    /** What a dragged edge lands on: 1 beats, 2 half beats too, 0 neither (the desktop's "Snap to beats"). */
+    var beatSnap by mutableIntStateOf(2)
+    /** The word playing by itself, for the strip to light. */
+    var alone by mutableStateOf<Triple<Int, Int, Int>?>(null)
+    /** Which playing of it this is. */
+    var aloneNo by mutableIntStateOf(0)
+        private set
+
+    /** The word's syllable at [c] by itself. */
+    fun hearAlone(c: Triple<Int, Int, Int>, t: Transport) {
+        val s = doc.group(c.first, c.second)?.syls?.getOrNull(c.third) ?: return
+        val from = s.start; val to = s.end
+        if (from == null || to == null || to <= from) { said = "this word has no times yet"; return }
+        alone = c
+        aloneNo++
+        t.hear(from, to)
+    }
+
     /** Seconds of lead-in when a row is played again. */
     var preroll = 1.5
     /** How much of the song has times: syllables timed over all syllables. */
@@ -188,24 +215,23 @@ class EditorState(start: Doc, val title: String, val artist: String) {
     fun sweepDone(t: Transport) {
         val armedRow = armed ?: return
         val n = sweep.done(stampAt(t))
-        val msg = "dragged $n syllable${if (n == 1) "" else "s"}"
-        changed(msg)
+        changed("dragged $n syllable${if (n == 1) "" else "s"}")
         when (val next = advanceDrag(doc, armedRow.first, armedRow.second)) {
-            is Next.Same -> said = "$msg — ${next.left} still without times here; drag on or replay"
-            is Next.AllDone -> said = "$msg — every row has times now"
+            is Next.Same -> said = "${next.left} syllable${if (next.left == 1) "" else "s"} left in this line"
+            is Next.AllDone -> said = "every row has times now"
             is Next.Arm -> {
                 arm(next.line, next.voice)
                 if (next.replay) {
                     replay(t)
-                    said = "$msg — the ad-lib next; playing the line again"
-                } else said = "$msg — next: line ${next.line + 1}"
+                    said = "now its ad-lib, playing the line again"
+                } else said = "next: line ${next.line + 1}"
             }
         }
     }
 
     fun sweepCancel() {
         sweep.cancel()
-        changed("drag dropped — the row is as it was")
+        changed("drag dropped, nothing changed")
     }
 
     /** Play the armed row's line from a little before it starts. */
@@ -213,7 +239,7 @@ class EditorState(start: Doc, val title: String, val artist: String) {
         val (line, voice) = armed ?: return
         val a = doc.lines.getOrNull(line)?.span()?.first
         if (a == null) {
-            said = "nothing in this line is timed yet — play on and drag when the words come"
+            said = "no times here yet: drag as it is sung"
             return
         }
         val leadIn = voice > 0 && doc.group(line, voice)?.leadIn == true
@@ -244,7 +270,7 @@ class EditorState(start: Doc, val title: String, val artist: String) {
                 return
             }
         }
-        val c = cursor ?: run { said = "nothing to time — tap a word first"; return }
+        val c = cursor ?: run { said = "tap a word first"; return }
         val got = tap(history, action, c.first, c.second, c.third, stampAt(t)) { l, v, k ->
             step(l, v, k, 1)
         } ?: return
@@ -261,7 +287,7 @@ class EditorState(start: Doc, val title: String, val artist: String) {
                     changed(said2)
                     val last = doc.lines[line].lead.syls.size - 1
                     step(line, 0, last, 1)?.let { cursor = it }
-                    said = "$said2 — the next tap starts what comes after it"
+                    said = "$said2, tap on for the next one"
                 }
             }
         }

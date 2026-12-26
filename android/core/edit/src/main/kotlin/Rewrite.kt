@@ -11,8 +11,8 @@ import java.text.Normalizer
  * written inside a line -- `editor/ops.py`'s `rewrite_line`, `time_pool`,
  * `take_times`, the find/replace block and `inline_adlibs`/`gather_adlibs`.
  *
- * Readings (`Syl.roman`) are not carried: the phone's document has none, and
- * romanises when it draws.
+ * A syllable respelled loses its reading, as on the desktop: it was the old
+ * spelling's.
  */
 
 // ------------------------------------------------------------------ helpers
@@ -138,7 +138,7 @@ fun Ops.applyText(doc: WDoc, text: String): String? {
         }
     }
     doc.lines = out
-    return "${out.size} lines — $kept unchanged"
+    return "${out.size} lines, $kept unchanged"
 }
 
 // ------------------------------------------------------------ find / replace
@@ -264,7 +264,7 @@ private fun reword(old: List<WSyl>, new: String): List<WSyl> {
     val alike = Matcher.chars(was.lowercase(), new.lowercase()).ratio() >= 0.6
     val pieces = if (alike) sharePieces(old.map { it.text }, new) else null
     if (pieces != null) {
-        for ((s, p) in old.zip(pieces)) if (s.text != p) s.text = p
+        for ((s, p) in old.zip(pieces)) if (s.text != p) { s.text = p; s.roman = "" }
         return old
     }
     val starts = old.mapNotNull { it.start }

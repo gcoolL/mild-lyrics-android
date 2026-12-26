@@ -19,6 +19,14 @@ const val AMLL_RAW = "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/ma
 private const val INDEX_KEY = "amll-index.json"
 private const val INDEX_TTL = 7 * 86400.0
 
+/** Until when a new index is not asked for, one having failed to come (ms). */
+@Volatile private var indexRest = 0L
+private const val INDEX_REST_MS = 10 * 60_000L
+private val indexLock = Any()
+
+/** For the tests: the index may be asked for again at once. */
+internal fun amllRested() { indexRest = 0L }
+
 private const val WS = " \\t\\n\\u000b\\u000c\\r\\u00a0\\u2000-\\u200a\\u3000"
 
 /** How a byline is written when it names more than one person. */
@@ -31,21 +39,28 @@ private fun esc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
  *
  * Kept for a week. Where the fetch fails, whatever was kept last is used
  * however old it is: a stale index answers for most songs, and no index
- * answers for none.
+ * answers for none. One download at a time, and none for [INDEX_REST_MS]
+ * after one that failed.
  */
-fun amllIndex(http: Http, store: Store): Map<String, String> {
-    val age = store.age(INDEX_KEY)
-    if (age != null && age < INDEX_TTL) {
-        store.read(INDEX_KEY)?.let { held ->
-            runCatching { return Json.parseToJsonElement(held).jsonObject.mapValues {
-                it.value.jsonPrimitive.content } }
-        }
+fun amllIndex(http: Http, store: Store): Map<String, String> = freshIndex(store) ?: synchronized(indexLock) {
+    // Another walk may have fetched it while this one waited.
+    freshIndex(store) ?: newIndex(http, store)
+}
+
+private fun heldIndex(store: Store): Map<String, String>? = store.read(INDEX_KEY)?.let { held ->
+    runCatching { Json.parseToJsonElement(held).jsonObject.mapValues { it.value.jsonPrimitive.content } }.getOrNull()
+}
+
+private fun freshIndex(store: Store): Map<String, String>? =
+    store.age(INDEX_KEY)?.takeIf { it < INDEX_TTL }?.let { heldIndex(store) }
+
+private fun newIndex(http: Http, store: Store): Map<String, String> {
+    val resting = System.currentTimeMillis() < indexRest
+    val blob = if (resting) null else http.get("$AMLL_RAW/metadata/raw-lyrics-index.jsonl", "application/x-ndjson")
+    if (blob == null) {
+        if (!resting && http.wanted) indexRest = System.currentTimeMillis() + INDEX_REST_MS
+        return heldIndex(store) ?: emptyMap<String, String>().also { if (resting) http.blame("its index could not be fetched") }
     }
-    val blob = http.get("$AMLL_RAW/metadata/raw-lyrics-index.jsonl", "application/x-ndjson")
-        ?: return store.read(INDEX_KEY)?.let { held ->
-            runCatching { Json.parseToJsonElement(held).jsonObject.mapValues {
-                it.value.jsonPrimitive.content } }.getOrNull()
-        } ?: emptyMap()
 
     val out = linkedMapOf<String, String>()
     for (line in blob.decodeToString().lines()) {

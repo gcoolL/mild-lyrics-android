@@ -2,8 +2,8 @@ package lyrics.editor
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,14 +12,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,21 +33,22 @@ import lyrics.edit.replaceAll
 import lyrics.edit.replaceIn
 
 /**
- * The lyric editor, for a phone -- the desktop editor's new look.
+ * The lyric editor, for a phone. The lyric gets the screen; everything else
+ * sits in a dock at the bottom, where the thumb is.
  *
- *     Done   title / artist          ↶ ↷  Save ▾  ⋯
+ *     ‹  title / artist                    ↶ ↷ ⋯
+ *     ┌ the lyric, line per line, chips per syllable ┐
+ *     │                                   (toasts)   │
+ *     ┌ waveform strip: drag it to scrub (not Preview) ┐
+ *     the mode's pad -- or the selection / picks bar
+ *     ▶  0:21.84  ──────●─────────   (clock: tap → Playback sheet, drag → scrub)
  *     [ Edit | Timing | Drag sync | Preview ]
- *     the mode's two or three commands, and ▾ for the rest
- *     ┌ transport: play, clock, seeks, speed, tapping, follow ┐
- *     ┌ waveform: the words in lanes under a playhead          ┐
- *     ┌ the lyric, line per line, chips per syllable           ┐
- *     the mode's pad: Start / Commit / End, or the drag bar
- *     what just happened                          next: “word”
  *
+ * ⋯ holds every command without a key of its own, grouped; tapping a word
+ * twice, a line's number, or "Act on them…" opens that thing's own sheet.
  * The modes only decide what is SHOWN, as on the desktop: a word can be
  * fixed while timing and timed while editing.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditorScreen(
     state: EditorState,
@@ -58,7 +60,11 @@ fun EditorScreen(
     preview: @Composable (Doc, Double, Modifier) -> Unit,
     onSave: () -> Unit,
     onExport: (String) -> Unit,
+    /** What Export can write: (key, name, what it keeps). */
+    formats: List<Triple<String, String, String>>,
     onClose: () -> Unit,
+    /** Takes the reader's saved edit away and closes; null when there is none. */
+    onDropEdit: (() -> Unit)? = null,
 ) {
     @Suppress("UNUSED_EXPRESSION") state.version
     var position by remember { mutableDoubleStateOf(0.0) }
@@ -76,13 +82,17 @@ fun EditorScreen(
         }
     }
     var ask by remember { mutableStateOf<Ask?>(null) }
-    var wordSheet by remember { mutableStateOf(false) }
-    var lineSheet by remember { mutableStateOf<Int?>(null) }
-    val cmds = remember(state, transport) { Commands(state, transport) { ask = it } }
+    var sheet by remember { mutableStateOf<Sheet?>(null) }
+    // Preview can hide the top bar and the modes, leaving the lyric and the playback bar.
+    var chrome by remember { mutableStateOf(true) }
+    val cmds = remember(state, transport) {
+        Commands(state, transport) { a -> if (a == Ask.Settings) sheet = Sheet.Playback else ask = a }
+    }
     BackHandler {
         when {
             state.sweep.live -> state.sweepCancel()
             state.finding -> state.finding = false
+            !chrome -> chrome = true
             state.picks.isNotEmpty() -> state.picks = emptySet()
             state.selected.isNotEmpty() -> state.selected = emptySet()
             else -> { onSave(); onClose() }
@@ -94,44 +104,112 @@ fun EditorScreen(
             if (txt.isNotBlank()) state.perform { d -> Ops.insertSyllable(d, line, voice, n, txt) }
         }
     }
+    val pickMode: (Mode) -> Unit = {
+        if (state.sweep.live) state.sweepCancel()
+        state.mode = it
+        chrome = true
+        if (it == Mode.DRAG && state.armed == null) state.armed = lyrics.edit.nextToTime(state.doc)
+    }
+    // How long the song is, for the seek bar: the audio's own length where we read it, else past the last timed word.
+    val length = remember(envelope, envelopeHz, state.version) {
+        if (envelope != null && envelopeHz > 0) envelope.size.toDouble() / envelopeHz
+        else state.doc.lines.mapNotNull { it.span().let { s -> s.second ?: s.first } }.maxOrNull()?.let { it + 10.0 }
+    }
     val wide = LocalConfiguration.current.let { it.screenWidthDp > it.screenHeightDp }
-
-    Box(Modifier.fillMaxSize().backdrop(palette)) {
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()
-            .padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            TopBar(state, cmds, onSave, onExport, onClose)
-            Seg(Mode.entries, state.mode, { it.label }, Modifier.fillMaxWidth(), big = true) {
-                if (state.sweep.live) state.sweepCancel()
-                state.mode = it
-                if (it == Mode.DRAG && state.armed == null) state.armed = lyrics.edit.nextToTime(state.doc)
-            }
-            Tools(state, cmds, transport)
-            if (state.finding) FindBar(state)
-            if (wide) {
-                // Landscape: the controls on the left, the lyric on the right.
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column(Modifier.weight(0.46f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TransportPane(state, transport, position)
-                        if (state.mode != Mode.PREVIEW) WavePane(state, envelope, envelopeHz, envelopeNote, position, transport)
-                        Pad(state, transport)
-                    }
-                    Middle(state, position, preview, Modifier.weight(0.54f), { wordSheet = true }, { lineSheet = it }, cmds, addWord)
+    // A phone on its side, not a tablet: the pads come down a size, or the keys tapped in time fall off the foot.
+    val low = wide && LocalConfiguration.current.screenHeightDp < 600
+    val showChrome = state.mode != Mode.PREVIEW || chrome
+    val playback: @Composable () -> Unit = {
+        MiniTransport(state, transport, position, length, onClock = { sheet = Sheet.Playback },
+            extra = if (state.mode == Mode.PREVIEW) ({
+                Box(Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button) { chrome = !chrome }
+                    .semantics { contentDescription = if (chrome) "Hide the controls" else "Show the controls" },
+                    contentAlignment = Alignment.Center) {
+                    Icon(EdIcons.Expand, null, tint = Ed.text, modifier = Modifier.size(20.dp))
                 }
-            } else {
-                TransportPane(state, transport, position)
-                if (state.mode != Mode.PREVIEW) WavePane(state, envelope, envelopeHz, envelopeNote, position, transport)
-                Middle(state, position, preview, Modifier.weight(1f), { wordSheet = true }, { lineSheet = it }, cmds, addWord)
-                Pad(state, transport)
+            }) else null)
+    }
+    val wave: @Composable () -> Unit = {
+        if (state.mode != Mode.PREVIEW && state.waveShown)
+            WaveStrip(state, envelope, envelopeHz, envelopeNote, position, transport,
+                tall = wide && (!low || state.mode == Mode.EDIT), slim = low && state.mode != Mode.EDIT)
+    }
+    val pad: @Composable () -> Unit = {
+        when {
+            state.picks.isNotEmpty() -> PickBar(state) {
+                // One word picked is just a word: its own sheet, with the cursor on it.
+                val one = state.picks.singleOrNull()
+                val run = one?.let { p -> state.doc.group(p.line, p.voice)?.words()?.getOrNull(p.word) }
+                if (one != null && run != null) {
+                    state.cursor = Triple(one.line, one.voice, run.first())
+                    state.picks = emptySet()
+                    sheet = Sheet.Word
+                } else sheet = Sheet.Picked
             }
-            if (state.picks.isNotEmpty()) PickBar(state) { wordSheet = true }
-            else if (state.selected.isNotEmpty() && state.mode != Mode.PREVIEW) SelectionBar(state)
-            StatusLine(state)
+            state.selected.isNotEmpty() && state.mode != Mode.PREVIEW -> SelectionBar(state) { sheet = Sheet.Selection }
+            state.mode == Mode.TIMING -> TimingPad(state, transport, low)
+            state.mode == Mode.DRAG -> DragPad(state, transport, low)
+            else -> {}
         }
     }
 
-    if (wordSheet) CmdSheet(if (state.picks.isNotEmpty()) "${state.picks.size} words picked" else wordTitle(state),
-        if (state.picks.isNotEmpty()) cmds.picked() else cmds.word()) { wordSheet = false }
-    lineSheet?.let { i -> CmdSheet("Line ${i + 1}", cmds.line(i)) { lineSheet = null } }
+    // Rounded screen corners cut into the bottom row: what of a corner the system bars don't
+    // already keep clear is kept clear here (a circle of radius r reaches in r(1 - 1/sqrt2) on its diagonal).
+    val corner = bottomCorner()
+    val navBottom = with(LocalDensity.current) { WindowInsets.safeDrawing.getBottom(this).toDp() }
+    val cornerLift = (corner * 0.3f - navBottom).coerceAtLeast(0.dp)
+    val cornerSide = (corner * 0.3f - 8.dp).coerceAtLeast(0.dp)
+    Box(Modifier.fillMaxSize().backdrop(palette)) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()
+            .padding(horizontal = 8.dp, vertical = 4.dp).padding(bottom = cornerLift), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (state.finding) FindBar(state)
+            else if (showChrome) TopBar(state, onClose = { onSave(); onClose() },
+                modes = if (low) ({ ModeBar(state, pickMode) }) else null) { sheet = Sheet.More }
+            if (low && state.mode == Mode.PREVIEW) {
+                // Nothing to put beside the preview: it has the whole width, over the playback bar.
+                Middle(state, position, preview, Modifier.weight(1f), cmds, addWord,
+                    onWord = { sheet = Sheet.Word }, onLine = { sheet = Sheet.Line(it) })
+                playback()
+            } else if (wide) {
+                // Landscape: the dock on the left, the lyric on the right.
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // The pad and playback are always in reach: what doesn't fit is
+                    // the waveform, scrolled up out of their way.
+                    Column(Modifier.weight(0.46f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val fold = rememberScrollState()
+                        LaunchedEffect(fold.maxValue, state.mode) { fold.scrollTo(fold.maxValue) }
+                        Column(Modifier.weight(1f, fill = false).verticalScroll(fold), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            wave(); pad()
+                        }
+                        playback()
+                        if (showChrome && (!low || state.finding)) ModeBar(state, pickMode)
+                    }
+                    Middle(state, position, preview, Modifier.weight(0.54f), cmds, addWord,
+                        onWord = { sheet = Sheet.Word }, onLine = { sheet = Sheet.Line(it) })
+                }
+            } else {
+                Middle(state, position, preview, Modifier.weight(1f), cmds, addWord,
+                    onWord = { sheet = Sheet.Word }, onLine = { sheet = Sheet.Line(it) })
+                wave(); pad(); playback()
+                if (showChrome) Box(Modifier.padding(horizontal = cornerSide)) { ModeBar(state, pickMode) }
+            }
+        }
+    }
+
+    val close = { sheet = null }
+    when (val sh = sheet) {
+        null -> {}
+        Sheet.Word -> CmdSheet(wordTitle(state), wordSub(state), cmds.word(), close)
+        Sheet.Picked -> CmdSheet("${state.picks.size} words picked", null, cmds.picked(), close)
+        Sheet.Selection -> CmdSheet("${state.selected.size} selected", null, cmds.selection(), close)
+        is Sheet.Line -> LineSheet(state, sh.index, cmds, openWord = { sheet = Sheet.Word }, close = close)
+        Sheet.Playback -> PlaybackSheet(state, transport, position, close)
+        Sheet.Export -> ExportSheet(formats, onExport, close)
+        Sheet.More -> MoreSheet(moreGroups(state, cmds, onSave, { sheet = Sheet.Export }, { sheet = Sheet.Playback },
+            onDropEdit?.let { drop -> { ask = Ask.Confirm("Remove your edit?",
+                "The lyric goes back to the imported file or the online one. A copy of your edit is kept on the phone.",
+                "Remove", drop) } }), state.mode, close)
+    }
     when (val a = ask) {
         null -> {}
         is Ask.Words -> WordsDialog(a) { ask = null }
@@ -140,145 +218,159 @@ fun EditorScreen(
         Ask.AsText -> AsTextDialog(state, cmds) { ask = null }
         Ask.AutoSplit -> AutoSplitDialog(state) { ask = null }
         is Ask.Split -> SplitDialog(state, a) { ask = null }
-        Ask.Settings -> TimingSettingsDialog(state) { ask = null }
+        Ask.Settings -> { ask = null; sheet = Sheet.Playback }
+        is Ask.Confirm -> ConfirmDialog(a) { ask = null }
     }
+}
+
+/** Which sheet is up. */
+private sealed interface Sheet {
+    data object Word : Sheet
+    data object Picked : Sheet
+    data object Selection : Sheet
+    data class Line(val index: Int) : Sheet
+    data object Playback : Sheet
+    data object Export : Sheet
+    data object More : Sheet
+}
+
+/** ⋯'s groups, the current mode's first. */
+private fun moreGroups(state: EditorState, cmds: Commands, onSave: () -> Unit, export: () -> Unit,
+                       playback: () -> Unit, dropEdit: (() -> Unit)?): List<CmdGroup> {
+    val file = CmdGroup("File", listOf(Cmd("Save") { onSave(); state.said = "saved" }, Cmd("Export…", go = export)) + cmds.file() +
+        listOfNotNull(dropEdit?.let { Cmd("Remove your edit…", danger = true, go = it) }))
+    val lines = CmdGroup("Lines", cmds.lines())
+    val words = CmdGroup("Words", cmds.words())
+    val voices = CmdGroup("Voices", cmds.voices())
+    val timing = CmdGroup("Timing", cmds.nudges() + cmds.timing())
+    val drag = CmdGroup("Drag sync", cmds.drag())
+    val settings = CmdGroup("Settings", listOf(
+        Cmd("Timing settings…", go = playback),
+        Cmd(if (state.waveShown) "Hide the waveform" else "Show the waveform") { state.waveShown = !state.waveShown }))
+    return when (state.mode) {
+        Mode.EDIT -> listOf(lines, words, voices, timing, file, settings)
+        Mode.TIMING -> listOf(timing, lines, words, voices, file, settings)
+        Mode.DRAG -> listOf(drag, timing, lines, file, settings)
+        Mode.PREVIEW -> listOf(file, settings)
+    }.filter { it.items.isNotEmpty() }
 }
 
 private fun wordTitle(state: EditorState): String {
     val c = state.cursor ?: return "Word"
     val g = state.doc.group(c.first, c.second) ?: return "Word"
     val run = g.words().firstOrNull { c.third in it } ?: return "Word"
-    return "“${g.wordText(run)}” · ${if (c.second > 0) "ad-lib of " else ""}line ${c.first + 1}"
+    val syl = g.syls.getOrNull(c.third)?.text ?: ""
+    val word = g.wordText(run)
+    return if (run.size > 1) "“$syl” in “$word”" else "“$word”"
+}
+
+private fun wordSub(state: EditorState): String {
+    val c = state.cursor ?: return ""
+    return (if (c.second > 0) "ad-lib of " else "") + "line ${c.first + 1}"
 }
 
 @Composable
 private fun Middle(state: EditorState, position: Double, preview: @Composable (Doc, Double, Modifier) -> Unit,
-                   modifier: Modifier, onWord: () -> Unit, onLine: (Int) -> Unit, cmds: Commands,
-                   onAdd: (Int, Int) -> Unit) {
-    Box(modifier.fillMaxWidth().glass()) {
+                   modifier: Modifier, cmds: Commands, onAdd: (Int, Int) -> Unit, onWord: () -> Unit, onLine: (Int) -> Unit) {
+    // The document is not snapshot state: reading the version is what redraws this when it changes.
+    @Suppress("UNUSED_EXPRESSION") state.version
+    Box(modifier.fillMaxWidth()) {
         if (state.mode == Mode.PREVIEW) preview(state.doc, position, Modifier.fillMaxSize())
         else if (state.doc.lines.isEmpty()) Column(Modifier.fillMaxSize().padding(24.dp),
             verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Text("No words yet", color = Ed.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(6.dp))
-            Text("Paste or type the lyric, one line per row, and time it after.", color = Ed.mute, fontSize = 13.sp)
+            Text("Paste or type the lyric, one line per row, and time it after.", color = Ed.mute, fontSize = 14.sp)
             Spacer(Modifier.height(12.dp))
-            GBtn("Write the words…", strong = true) { cmds.file()[1].second() }
+            GBtn("Write the words…", strong = true) { cmds.file()[1].go() }
         }
         else LineList(state, position, onWord, onLine, onAdd, Modifier.fillMaxSize())
+        Toast(state)
+    }
+}
+
+/** The slim waveform over the dock; its handle makes it taller. [slim]: beside the pads of a phone on its side, with no room to. */
+@Composable
+private fun WaveStrip(state: EditorState, env: FloatArray?, hz: Int, note: String?, position: Double, t: Transport, tall: Boolean,
+                      slim: Boolean = false) {
+    var big by remember(tall) { mutableStateOf(tall) }
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ed.glass).border(1.dp, Ed.rule, RoundedCornerShape(12.dp))) {
+        Waveform(state, env, hz, position, t, note = note, compact = !big, one = slim)
+        if (!slim) Box(Modifier.fillMaxWidth().height(18.dp).clickable(role = Role.Button) { big = !big }
+            .semantics { contentDescription = if (big) "Make the waveform slim" else "Make the waveform taller" },
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(width = 32.dp, height = 3.dp).clip(RoundedCornerShape(2.dp)).background(Ed.faint))
+        }
     }
 }
 
 // ------------------------------------------------------------------ top bar
 
 @Composable
-private fun TopBar(state: EditorState, cmds: Commands, onSave: () -> Unit, onExport: (String) -> Unit, onClose: () -> Unit) {
-    var saveMenu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        GBtn("Done", pad = 10.dp) { onSave(); onClose() }
+private fun TopBar(state: EditorState, onClose: () -> Unit, modes: (@Composable () -> Unit)? = null, onMore: () -> Unit) {
+    // The document is not snapshot state: reading the version is what redraws this when it changes.
+    @Suppress("UNUSED_EXPRESSION") state.version
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        TopIcon(EdIcons.Back, "Done, saves", onClick = onClose)
         Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
-            Text(state.title.ifBlank { "untitled" }, color = Ed.text, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+            Text(state.title.ifBlank { "untitled" }, color = Ed.text, fontWeight = FontWeight.Bold, fontSize = 16.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(state.artist + if (state.dirty) " · unsaved" else "", color = Ed.mute, fontSize = 12.sp, maxLines = 1,
+            Text(state.artist + if (state.dirty) " · unsaved" else " · saved", color = Ed.mute, fontSize = 13.sp, maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
         }
-        GBtn("↶", pad = 10.dp, size = 16, enabled = state.history.canUndo, modifier = Modifier.semantics { contentDescription = "Undo" }) { state.undo() }
-        GBtn("↷", pad = 10.dp, size = 16, enabled = state.history.canRedo, modifier = Modifier.semantics { contentDescription = "Redo" }) { state.redo() }
-        Box {
-            Row(Modifier.clip(RoundedCornerShape(10.dp)).background(Ed.text)) {
-                Text("Save", color = Ed.onAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp,
-                    modifier = Modifier.clickable { onSave(); state.said = "saved" }.padding(horizontal = 12.dp, vertical = 8.dp))
-                Box(Modifier.width(1.dp).height(34.dp).background(Ed.onAccent.copy(alpha = 0.2f)))
-                Text("▾", color = Ed.onAccent, fontSize = 13.sp,
-                    modifier = Modifier.clickable { saveMenu = true }.padding(horizontal = 9.dp, vertical = 8.dp)
-                        .semantics { contentDescription = "Export" })
-            }
-            DropdownMenu(saveMenu, { saveMenu = false }, containerColor = Color(0xFF1A1A20)) {
-                for ((fmt, what) in listOf("ttml" to "TTML", "elrc" to "Enhanced LRC", "lrc" to "LRC", "json" to "JSON", "text" to "Plain text"))
-                    DropdownMenuItem(text = { Text("Export as $what", color = Ed.text) }, onClick = { saveMenu = false; onExport(fmt) })
-            }
-        }
-        GMenu("⋯", cmds::file)
+        // On a phone on its side the mode switch stands here, where there is width to spare.
+        if (modes != null) Box(Modifier.weight(1.5f).padding(horizontal = 4.dp)) { modes() }
+        TopIcon(EdIcons.Undo, "Undo", state.history.canUndo) { state.undo() }
+        TopIcon(EdIcons.Redo, "Redo", state.history.canRedo) { state.redo() }
+        TopIcon(EdIcons.More, "More: save, export, find, lines, words, voices, timing", onClick = onMore)
     }
 }
 
-/** The two or three commands each mode uses most, and ▾ for the rest. */
 @Composable
-private fun Tools(state: EditorState, cmds: Commands, t: Transport) {
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        when (state.mode) {
-            Mode.EDIT -> {
-                GBtn("Auto split…") { cmds.words().first().second() }
-                GMenu("Lines", cmds::lines)
-                GMenu("Words", cmds::words)
-                GMenu("Voices", cmds::voices)
-            }
-            Mode.TIMING -> {
-                GBtn("−0.05s", pad = 9.dp) { cmds.shift(-0.05) }
-                GBtn("−0.01s", pad = 9.dp) { cmds.shift(-0.01) }
-                GBtn("Offset…", pad = 9.dp) { cmds.timing().first { it.first == "Offset…" }.second() }
-                GBtn("+0.01s", pad = 9.dp) { cmds.shift(0.01) }
-                GBtn("+0.05s", pad = 9.dp) { cmds.shift(0.05) }
-                GMenu("Timing", cmds::timing)
-                GMenu("Lines", cmds::lines)
-            }
-            Mode.DRAG -> {
-                GBtn("Clear the row") {
-                    val r = state.armed
-                    if (r != null) state.perform { Ops.clearTimes(it, listOf(lyrics.edit.Row(r.first, r.second))) }
-                }
-                GBtn("Where I left off") {
-                    val n = lyrics.edit.nextToTime(state.doc)
-                    if (n == null) state.said = "every row has times now" else state.arm(n.first, n.second)
-                }
-                GMenu("Drag sync", cmds::drag)
-                GMenu("Timing", cmds::timing)
-                GMenu("Lines", cmds::lines)
-            }
-            Mode.PREVIEW -> {
-                GBtn("From the top") { t.seek(0.0); if (!t.playing) t.toggle() }
-                GBtn("From this line") {
-                    val a = state.cursor?.let { state.doc.lines.getOrNull(it.first)?.span()?.first }
-                    if (a != null) { t.seek(maxOf(0.0, a - 0.3)); if (!t.playing) t.toggle() } else state.said = "tap a word in Edit first"
-                }
-            }
-        }
+private fun TopIcon(icon: ImageVector, what: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(Modifier.size(44.dp).clip(RoundedCornerShape(22.dp)).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        .semantics { contentDescription = what }, contentAlignment = Alignment.Center) {
+        Icon(icon, null, tint = if (enabled) Ed.text else Ed.faint, modifier = Modifier.size(21.dp))
     }
 }
 
 // ---------------------------------------------------------------- find bar
 
+/** Find and replace, over the top bar while it is open. Matches are marked in the list. */
 @Composable
 private fun FindBar(state: EditorState) {
     val hits = remember(state.version, state.query) { state.hits }
-    var replacing by remember { mutableStateOf(false) }
     val colors = TextFieldDefaults.colors(
-        focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+        focusedContainerColor = Ed.glass, unfocusedContainerColor = Ed.glass,
         focusedTextColor = Ed.text, unfocusedTextColor = Ed.text, cursorColor = Ed.accent,
-        focusedIndicatorColor = Ed.text.copy(alpha = 0.5f), unfocusedIndicatorColor = Ed.rule)
-    Column(Modifier.fillMaxWidth().glass().padding(horizontal = 8.dp, vertical = 4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextField(state.query, { state.query = it; state.hit = 0 }, singleLine = true, colors = colors,
+        focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent)
+    val shape = RoundedCornerShape(12.dp)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextField(state.query, { state.query = it; state.hit = 0 }, singleLine = true, colors = colors, shape = shape,
                 placeholder = { Text("Find", color = Ed.faint) }, modifier = Modifier.weight(1f),
-                textStyle = TextStyle(fontSize = 14.sp))
-            Text(if (state.query.isBlank()) "" else if (hits.isEmpty()) "none" else "${state.hit + 1}/${hits.size}",
-                color = Ed.mute, fontSize = 12.sp)
-            GBtn("‹", pad = 9.dp, enabled = hits.isNotEmpty()) { state.hit = (state.hit - 1 + hits.size) % hits.size }
-            GBtn("›", pad = 9.dp, enabled = hits.isNotEmpty()) { state.hit = (state.hit + 1) % hits.size }
-            GBtn(if (replacing) "▴" else "Replace", pad = 9.dp) { replacing = !replacing }
-            GBtn("✕", pad = 9.dp) { state.finding = false }
+                textStyle = TextStyle(fontSize = 16.sp),
+                suffix = { Text(if (state.query.isBlank()) "" else if (hits.isEmpty()) "none" else "${state.hit + 1}/${hits.size}",
+                    color = Ed.mute, fontSize = 13.sp) })
+            TopIcon(EdIcons.Back, "Previous match", hits.isNotEmpty()) { state.hit = (state.hit - 1 + hits.size) % hits.size }
+            Box(Modifier.size(44.dp).clip(RoundedCornerShape(22.dp))
+                .clickable(enabled = hits.isNotEmpty(), role = Role.Button) { state.hit = (state.hit + 1) % hits.size }
+                .semantics { contentDescription = "Next match" }, contentAlignment = Alignment.Center) {
+                Icon(EdIcons.Back, null, tint = if (hits.isNotEmpty()) Ed.text else Ed.faint,
+                    modifier = Modifier.size(21.dp).graphicsLayer { scaleX = -1f })
+            }
+            TopIcon(EdIcons.Close, "Close find") { state.finding = false }
         }
-        if (replacing) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextField(state.replacement, { state.replacement = it }, singleLine = true, colors = colors,
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            TextField(state.replacement, { state.replacement = it }, singleLine = true, colors = colors, shape = shape,
                 placeholder = { Text("Replace with", color = Ed.faint) }, modifier = Modifier.weight(1f),
-                textStyle = TextStyle(fontSize = 14.sp))
-            GBtn("Replace", pad = 9.dp, enabled = hits.isNotEmpty()) {
+                textStyle = TextStyle(fontSize = 16.sp))
+            GBtn("Replace", Modifier.height(48.dp), enabled = hits.isNotEmpty(), size = 14) {
                 val (i, v) = hits[state.hit.coerceIn(0, hits.size - 1)]
                 val q = state.query; val r = state.replacement
                 state.perform { d -> val n = Ops.replaceIn(d, i, v, q, r); if (n > 0) "replaced $n on line ${i + 1}" else null }
             }
-            GBtn("All", pad = 9.dp, enabled = hits.isNotEmpty()) {
+            GBtn("All", Modifier.height(48.dp), enabled = hits.isNotEmpty(), size = 14) {
                 val q = state.query; val r = state.replacement; val rows = hits
                 state.perform { d -> Ops.replaceAll(d, rows, q, r) }
                 state.hit = 0
@@ -287,173 +379,14 @@ private fun FindBar(state: EditorState) {
     }
 }
 
-// ---------------------------------------------------------------- transport
-
+/** The radius of the screen's bottom corners, or 0 where the system doesn't say (before Android 12). */
 @Composable
-private fun TransportPane(state: EditorState, t: Transport, position: Double) {
-    val haptic = LocalHapticFeedback.current
-    Column(Modifier.fillMaxWidth().glass().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Box(Modifier.clip(RoundedCornerShape(22.dp)).background(Ed.text)
-                .clickable { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); t.toggle() }
-                .padding(horizontal = 16.dp, vertical = 9.dp)) {
-                Text(if (t.playing) "❚❚ Pause" else "▶ Play", color = Ed.onAccent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-            }
-            Text(clockMs(position), color = Ed.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                style = TextStyle(fontFeatureSettings = "tnum"), modifier = Modifier.padding(horizontal = 4.dp))
-            Spacer(Modifier.weight(1f))
-            for ((lab, d) in listOf("−5" to -5.0, "−1" to -1.0, "+1" to 1.0, "+5" to 5.0))
-                GBtn(lab, pad = 8.dp, size = 12) { t.seek(maxOf(0.0, position + d)) }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Speed", color = Ed.mute, fontSize = 12.sp)
-            var rate by remember { mutableFloatStateOf(1f) }
-            Slider(rate, { r ->
-                val v = (Math.round(r * 20f) / 20f).coerceIn(0.5f, 1.5f)
-                if (v != rate) { if (t.rate(v)) rate = v else state.said = "this player cannot change speed" }
-            }, valueRange = 0.5f..1.5f, modifier = Modifier.weight(1f).height(28.dp),
-                colors = SliderDefaults.colors(thumbColor = Ed.text, activeTrackColor = Ed.text, inactiveTrackColor = Ed.chip))
-            Text("%.2f×".format(java.util.Locale.ROOT, rate), color = Ed.text, fontSize = 12.sp, style = TextStyle(fontFeatureSettings = "tnum"),
-                modifier = Modifier.clickable { if (t.rate(1f)) rate = 1f })
-            GSwitch("follow", state.follow) { state.follow = it }
-        }
-        if (state.mode == Mode.TIMING || state.mode == Mode.DRAG) Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Tapping", color = Ed.mute, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
-            Seg(Tapping.entries, state.tapping, { it.label }, Modifier.weight(1f)) { state.tapping = it }
-        }
-    }
-}
-
-@Composable
-private fun WavePane(state: EditorState, env: FloatArray?, hz: Int, note: String?, position: Double, t: Transport) {
-    Column(Modifier.fillMaxWidth().glass()) {
-        PaneHead("Waveform", if (state.waveShown) "Hide ▴" else "Show ▾") { state.waveShown = !state.waveShown }
-        if (state.waveShown) Waveform(state, env, hz, position, t, Modifier.padding(bottom = 4.dp), note)
-    }
-}
-
-// ---------------------------------------------------------------- the pads
-
-@Composable
-private fun Pad(state: EditorState, t: Transport) {
-    when (state.mode) {
-        Mode.TIMING -> TimingPad(state, t)
-        Mode.DRAG -> Column(Modifier.fillMaxWidth().glass()) {
-            PaneHead("Drag sync")
-            DragControls(state, t)
-            if (state.armed == null) Text("tap a line above to put it on the bar", color = Ed.faint, fontSize = 12.sp,
-                modifier = Modifier.fillMaxWidth().padding(16.dp))
-            else SyncBar(state, t)
-        }
-        else -> {}
-    }
-}
-
-/** Previous / next on top, Start / Commit / End under them -- the desktop's pad, at thumb size. */
-@Composable
-private fun TimingPad(state: EditorState, t: Transport) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PadKey("◀  Previous word", Modifier.weight(1f).height(44.dp), state.can("prev_word", t)) { state.fire("prev_word", t) }
-            PadKey("Next word  ▶", Modifier.weight(1f).height(44.dp), state.can("next_word", t)) { state.fire("next_word", t) }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PadKey("Start", Modifier.weight(1f).height(64.dp), state.can("sync_start", t)) { state.fire("sync_start", t) }
-            PadKey("Commit", Modifier.weight(1.3f).height(64.dp), state.can("sync_next", t), strong = true) { state.fire("sync_next", t) }
-            PadKey("End", Modifier.weight(1f).height(64.dp), state.can("sync_end", t)) { state.fire("sync_end", t) }
-        }
-    }
-}
-
-@Composable
-private fun PadKey(label: String, modifier: Modifier, why: String?, strong: Boolean = false, go: () -> Unit) {
-    val haptic = LocalHapticFeedback.current
-    val shape = RoundedCornerShape(14.dp)
-    Box(modifier.clip(shape).background(if (strong) Ed.text else Ed.glassDeep).then(Modifier.glass(shape, Color.Transparent))
-        .clickable(enabled = why == null) { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); go() }
-        .semantics { if (why != null) stateDescription = why },
-        contentAlignment = Alignment.Center) {
-        Text(label, color = when { why != null -> Ed.faint; strong -> Ed.onAccent; else -> Ed.text },
-            fontWeight = FontWeight.Bold, fontSize = 15.sp)
-    }
-}
-
-@Composable
-private fun DragControls(state: EditorState, t: Transport) {
-    val row = state.armed
-    val g = row?.let { state.doc.group(it.first, it.second) }
-    val left = g?.syls?.count { !it.timed } ?: 0
-    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            if (row == null) "Nothing armed"
-            else (if (row.second > 0) "ad-lib of " else "") + "line ${row.first + 1}" +
-                if (left > 0) " · $left of ${g!!.syls.size} untimed" else " · all timed",
-            color = Ed.mute, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        GBtn("Replay", pad = 9.dp, size = 12, enabled = state.can("drag_replay", t) == null) { state.replay(t) }
-        GBtn("Skip", pad = 9.dp, size = 12) { state.skipRow() }
-    }
-}
-
-// ------------------------------------------------------ selection and picks
-
-@Composable
-private fun SelectionBar(state: EditorState) {
-    val rows = state.selectedRows
-    val lines = state.selectedLines
-    Row(Modifier.fillMaxWidth().glass().horizontalScroll(rememberScrollState()).padding(6.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        GBtn("✕ ${rows.size}", pad = 10.dp) { state.selected = emptySet() }
-        GBtn("↑", pad = 12.dp) { state.perform { Ops.moveRows(it, rows, -1) }; state.selected = emptySet() }
-        GBtn("↓", pad = 12.dp) { state.perform { Ops.moveRows(it, rows, 1) }; state.selected = emptySet() }
-        if (lines.size > 1) GBtn("Merge") { state.perform { Ops.mergeRuns(it, lines) }; state.selected = emptySet() }
-        GBtn("Duplicate") { state.perform { Ops.duplicateRows(it, rows) }; state.selected = emptySet() }
-        GBtn("Main / duet") { state.perform { d -> Ops.swapAgents(d, lines) } }
-        GBtn("Spread") { state.perform { Ops.spreadRows(it, rows) } }
-        GBtn("Clear times") { state.perform { Ops.clearTimes(it, rows) } }
-        if (rows.all { it.voice == 0 }) {
-            GBtn("Ad-lib of line above") { state.perform { Ops.linesToBacking(it, rows, -1) }; state.selected = emptySet() }
-            GBtn("Take ad-lib into lead") { state.perform { Ops.toLeads(it, rows) } }
-        } else {
-            GBtn("Make ordinary line") { state.perform { Ops.adlibsToLines(it, rows) }; state.selected = emptySet() }
-            GBtn("Own row") { state.perform { Ops.splitOffBackings(it, rows) }; state.selected = emptySet() }
-        }
-        GBtn("Delete", danger = true) { state.perform { Ops.deleteRows(it, rows) }; state.selected = emptySet() }
-    }
-}
-
-@Composable
-private fun PickBar(state: EditorState, open: () -> Unit) {
-    Row(Modifier.fillMaxWidth().glass().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text("${state.picks.size} word${if (state.picks.size == 1) "" else "s"} picked", color = Ed.text, fontSize = 13.sp,
-            modifier = Modifier.weight(1f).padding(start = 6.dp))
-        GBtn("Unpick") { state.picks = emptySet() }
-        GBtn("Act on them…", strong = true, onClick = open)
-    }
-}
-
-@Composable
-private fun StatusLine(state: EditorState) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(state.said.ifEmpty { state.summary }, color = Ed.mute, fontSize = 11.sp, maxLines = 1,
-            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        if (state.mode == Mode.TIMING || state.mode == Mode.EDIT) Text(state.nextLabel, color = Ed.mute, fontSize = 11.sp,
-            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 8.dp).widthIn(max = 220.dp))
-    }
-}
-
-/** A sheet of commands, each a row to tap. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun CmdSheet(title: String, items: List<Cmd>, close: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = close, containerColor = Color(0xFF16161B), contentColor = Ed.text,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = Ed.faint) }) {
-        Text(title, color = Ed.text, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
-            for (c in items) Text(c.label, color = if (c.danger) Ed.warn else Ed.text, fontSize = 15.sp,
-                modifier = Modifier.fillMaxWidth().clickable { close(); c.go() }.padding(horizontal = 20.dp, vertical = 13.dp))
-        }
-    }
+private fun bottomCorner(): androidx.compose.ui.unit.Dp {
+    if (android.os.Build.VERSION.SDK_INT < 31) return 0.dp
+    val view = androidx.compose.ui.platform.LocalView.current
+    val px = view.rootWindowInsets?.let { w ->
+        maxOf(w.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
+              w.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0)
+    } ?: 0
+    return with(LocalDensity.current) { px.toDp() }
 }

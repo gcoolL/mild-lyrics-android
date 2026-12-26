@@ -91,6 +91,9 @@ data class Player(
     val playing: Boolean,
 )
 
+/** The end of the platform tag of the session that stands in for another device (lyrics.app.ConnectControls.ID). */
+private const val CONNECT_SESSION = "mild-connect"
+
 class NowPlaying(private val context: Context) {
 
     private val listener = ComponentName(context, MildNotificationListener::class.java)
@@ -141,16 +144,26 @@ class NowPlaying(private val context: Context) {
     fun sessions(): List<MediaController> {
         val mgr = manager ?: return emptyList()
         if (!allowed()) return emptyList()
-        val found = runCatching { mgr.getActiveSessions(listener) }.getOrNull() ?: return emptyList()
+        // Not the app's stand-in for another device (lyrics.app.ConnectControls): that song is read
+        // from Connect itself, and following its session here read it a second time, as this phone's.
+        val found = (runCatching { mgr.getActiveSessions(listener) }.getOrNull() ?: return emptyList())
+            .filterNot { it.packageName == context.packageName && it.tag?.endsWith(CONNECT_SESSION) == true }
         val want = pinned
         // One playing before one paused, then by rank: a paused Mild Lyrics (ranked above the YouTube
         // apps) kept the words off a song playing in YouTube.
         // A pin holds only while its player plays or nothing else does: a pinned Mild Lyrics left paused
         // kept the words off a song playing in YouTube.
         val othersPlay = found.any { it.packageName != want && playing(it) }
+        // Nothing playing: the one that played last, not the best-ranked. A pause put a paused
+        // Spotify (ranked first) in front of the player just paused, and the words jumped to it.
+        found.filter { playing(it) }
+            .minWithOrNull(compareBy({ if (it.packageName == want) 0 else 1 }, { rankOf(it.packageName) }))
+            ?.packageName?.let { lastPlayed = it }
+        val last = lastPlayed
         return found.sortedWith(compareBy(
             { if (want.isNotEmpty() && it.packageName == want && (playing(it) || !othersPlay)) 0 else 1 },
             { if (playing(it)) 0 else 1 },
+            { if (it.packageName == last) 0 else 1 },
             { rankOf(it.packageName) }))
     }
 
@@ -175,13 +188,31 @@ class NowPlaying(private val context: Context) {
      */
     fun seek(seconds: Double): Boolean {
         steer?.takeIf { it.active() }?.let { return it.seek(seconds) }
-        val c = followed() ?: return false
-        val can = c.playbackState?.actions ?: 0L
-        if (can and PlaybackState.ACTION_SEEK_TO == 0L) return false
+        val c = aimed() ?: return false
+        if (!seeks(c)) return false
         return runCatching {
             c.transportControls.seekTo((seconds * 1000).toLong().coerceAtLeast(0L))
             true
         }.getOrDefault(false)
+    }
+
+    /** Whether a seek would move the song: for the seek bar, which otherwise slides for nothing. */
+    fun canSeek(): Boolean {
+        steer?.takeIf { it.active() }?.let { return true }
+        return aimed()?.let { seeks(it) } ?: false
+    }
+
+    /**
+     * Whether this session will really seek. Spotify Free lists ACTION_SEEK_TO all the same, then
+     * on the phone ignores it: the words went to the tapped line and the song stayed where it was.
+     * It can't be asked for the plan, but Free is the one that lists no "previous" (see [transport]),
+     * and where Spotify won't go back it won't seek either.
+     */
+    private fun seeks(c: MediaController): Boolean {
+        val can = c.playbackState?.actions ?: 0L
+        if (can and PlaybackState.ACTION_SEEK_TO == 0L) return false
+        if (c.packageName == "com.spotify.music" && can and PlaybackState.ACTION_SKIP_TO_PREVIOUS == 0L) return false
+        return true
     }
 
     /**
@@ -205,7 +236,7 @@ class NowPlaying(private val context: Context) {
     /** Whether the player being followed will take a play/pause. */
     fun toggle(): Boolean {
         steer?.takeIf { it.active() }?.let { return it.toggle() }
-        val c = followed() ?: return false
+        val c = aimed() ?: return false
         val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
         return runCatching {
             if (playing) c.transportControls.pause() else c.transportControls.play()
@@ -213,13 +244,31 @@ class NowPlaying(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    /** Play or pause, whichever it does now. */
+    fun setPlaying(on: Boolean): Boolean {
+        steer?.takeIf { it.active() }?.let { return it.play(on) }
+        val c = aimed() ?: return false
+        return runCatching { if (on) c.transportControls.play() else c.transportControls.pause() }.isSuccess
+    }
+
     /** The next track, in whatever is playing. */
     fun next(): Boolean = steer?.takeIf { it.active() }?.next()
-        ?: runCatching { followed()?.transportControls?.skipToNext() != null }.getOrDefault(false)
+        ?: transport(PlaybackState.ACTION_SKIP_TO_NEXT) { it.skipToNext() }
 
     /** The previous track (or the start of this one), in whatever is playing. */
     fun previous(): Boolean = steer?.takeIf { it.active() }?.previous()
-        ?: runCatching { followed()?.transportControls?.skipToPrevious() != null }.getOrDefault(false)
+        ?: transport(PlaybackState.ACTION_SKIP_TO_PREVIOUS) { it.skipToPrevious() }
+
+    /**
+     * A skip, sent only where the followed player says it takes one. Spotify Free lists no
+     * "previous", and sent one anyway it put its position at 0 and left it there while the
+     * song played on -- the words sat at the start of the song.
+     */
+    private fun transport(action: Long, go: (MediaController.TransportControls) -> Unit): Boolean {
+        val c = aimed() ?: return false
+        if ((c.playbackState?.actions ?: 0L) and action == 0L) return false
+        return runCatching { go(c.transportControls); true }.getOrDefault(false)
+    }
 
     /**
      * A player on another device the words follow (Mild Connect): while it is
@@ -229,12 +278,16 @@ class NowPlaying(private val context: Context) {
     interface Steer {
         fun active(): Boolean
         fun toggle(): Boolean
+        fun play(on: Boolean): Boolean
         fun next(): Boolean
         fun previous(): Boolean
         fun seek(to: Double): Boolean
     }
 
     @Volatile var steer: Steer? = null
+
+    /** The package last seen playing (the first such, as sorted), which a pause keeps followed. */
+    @Volatile private var lastPlayed = ""
 
     /**
      * The session the words are following -- the same one [read] answers
@@ -244,8 +297,21 @@ class NowPlaying(private val context: Context) {
     private fun followed(): MediaController? =
         sessions().firstOrNull { runCatching { readOne(it) { System.nanoTime() / 1e9 } != null }.getOrDefault(false) }
 
+    /** Whose song is on screen ([Reading.who]), or null for none. */
+    @Volatile var shown: String? = null
+
+    /**
+     * The session the buttons reach: the one whose song is on screen, and no other. Looked up afresh, a skip
+     * went to a Spotify playing on the computer while the screen still showed something else. None for a song
+     * heard around the phone, or one on another device ([steer]).
+     */
+    private fun aimed(): MediaController? {
+        val who = shown ?: return followed()
+        return sessions().firstOrNull { it.packageName == who && runCatching { readOne(it) { System.nanoTime() / 1e9 } != null }.getOrDefault(false) }
+    }
+
     /** The followed session's token, for a controller that can do more than the transport (shuffle, repeat). */
-    fun followedToken(): android.media.session.MediaSession.Token? = runCatching { followed()?.sessionToken }.getOrNull()
+    fun followedToken(): android.media.session.MediaSession.Token? = runCatching { aimed()?.sessionToken }.getOrNull()
 
     /** What to call a package on screen. */
     fun labelOf(pkg: String): String = runCatching {
@@ -255,8 +321,10 @@ class NowPlaying(private val context: Context) {
 
     private fun rankOf(pkg: String?) = RANK[pkg] ?: RANK_UNKNOWN
 
-    private fun playing(c: MediaController) =
-        c.playbackState?.state == PlaybackState.STATE_PLAYING
+    /** This app's own player counts while it loads, too: at each skip a playing Spotify was followed for a moment, and took the next press. */
+    private fun playing(c: MediaController) = c.playbackState?.state.let {
+        it == PlaybackState.STATE_PLAYING || (it == PlaybackState.STATE_BUFFERING && c.packageName == context.packageName)
+    }
 
     /**
      * The best session going, as a reading -- or null when nothing is playing.
@@ -364,6 +432,8 @@ class NowPlaying(private val context: Context) {
             status = status,
             pos = ps.position / 1000.0,
             at = at,
+            // Zero while paused on some players, which is not a speed.
+            rate = ps.playbackSpeed.toDouble().takeIf { it > 0 } ?: 1.0,
             volume = c.playbackInfo?.let {
                 if (it.maxVolume > 0) it.currentVolume.toDouble() / it.maxVolume else null
             },

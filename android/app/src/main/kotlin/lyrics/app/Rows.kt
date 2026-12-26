@@ -12,6 +12,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.semantics
@@ -35,9 +36,17 @@ sealed interface LibPage {
     /** Every song on this phone by an artist, from their page's "See all". */
     data class ArtistSongs(val name: String) : LibPage
     data class Shelf(val title: String, val kind: String, val ids: List<Long>) : LibPage
+    /** An album ([title], [by] its artist) as far as it is on this phone; with no title, an artist's songs here. */
+    data class Here(val title: String, val by: String) : LibPage
+    /** A playlist of the reader's own, by its id. */
+    data class Mine(val id: String) : LibPage
+    /** A playlist that fills itself from rules, by its id. */
+    data class Smart(val id: String) : LibPage
     data object Liked : LibPage
     data object Stats : LibPage
     data object Radio : LibPage
+    /** Songs that are on this phone more than once. */
+    data object Tidy : LibPage
     /** A Spotify playlist, album, or the reader's Liked Songs there. */
     data class Spotify(val uri: String, val title: String, val sub: String = "") : LibPage
     /** An artist from the online catalogue (Deezer); [id] 0 is looked up by [name]. */
@@ -55,6 +64,8 @@ class Nav {
     /** Inside Settings: null, "sources" or "all". */
     var settingsPage by mutableStateOf<String?>(null)
     var libTab by mutableStateOf("Songs")
+    /** Which songs On this phone lists. */
+    var hereKind by mutableStateOf("All")
     /** Each Library tab's sort, by tab name, for as long as the app is open. */
     val libSort = mutableStateMapOf<String, String>()
     /** Plays a Spotify song, wherever it can be played; set by the screen that knows the players. */
@@ -83,6 +94,9 @@ class Nav {
  */
 val KindLane = Dispatchers.IO.limitedParallelism(2)
 
+/** How a song that will not play offline is drawn. */
+const val AWAY = 0.35f
+
 /** What a library row says about its words, read off the main thread. */
 @Composable
 fun kindOf(kinds: Kinds, t: Track): String {
@@ -107,8 +121,11 @@ fun SongRow(queue: Queue, t: Track, kinds: Kinds?, likes: Likes?, onPlay: () -> 
     val ink = if (dark) Mild.INK else Mild.t
     val nowId = queue.playing?.id
     val label = tag ?: kinds?.let { kindOf(it, t) }.orEmpty()
-    Box {
+    val away = remember(t, Offline.now, Offline.kept, queue.tracks.size) { Offline.away(t) }
+    val tv = tvRow()
+    Box(Modifier.alpha(if (away) AWAY else 1f)) {
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+            .tvRow(tv) { SongMenu.open = t.ref(queue.artOf(t)) }
             .combinedClickable(onClick = onPlay, onLongClick = { SongMenu.open = t.ref(queue.artOf(t)) },
                                onLongClickLabel = "More for ${t.title}")
             .padding(start = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -118,7 +135,7 @@ fun SongRow(queue: Queue, t: Track, kinds: Kinds?, likes: Likes?, onPlay: () -> 
             TwoLines(t.title, sub, Modifier.weight(1f).padding(start = 12.dp),
                      titleColor = if (nowId == t.id) Mild.PINK else ink, subColor = ink.copy(alpha = 0.55f))
             if (label.isNotEmpty()) Badge(label, dark, Modifier.padding(start = 8.dp))
-            MoreButton(ink, t.title) { SongMenu.open = t.ref(queue.artOf(t)) }
+            MoreButton(ink, t.title, tv) { SongMenu.open = t.ref(queue.artOf(t)) }
         }
         // The song's actions: the long press, or this. (The desktop's
         // right-click menu.)
@@ -132,7 +149,7 @@ fun PlaceRow(title: String, sub: String, art: Track?, queue: Queue?, round: Bool
              heart: Boolean = false, tile: Color? = null, artUrl: String = "", onLong: (() -> Unit)? = null, onOpen: () -> Unit) {
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-        .then(if (onLong != null) Modifier.combinedClickable(onClick = onOpen, onLongClick = onLong) else Modifier.clickable(onClick = onOpen))
+        .then(if (onLong != null) Modifier.tvHeld(onLong).combinedClickable(onClick = onOpen, onLongClick = onLong) else Modifier.clickable(onClick = onOpen))
         .padding(8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         when {
@@ -203,14 +220,19 @@ internal fun mmss(sec: Double): String {
 
 /** A Spotify song in a list: its cover from Spotify, and what this phone holds for its words. */
 @Composable
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, UnstableApi::class)
 fun SpRow(t: SpTrack, kinds: Kinds?, lead: String? = null, onPlay: () -> Unit) {
+    val away = remember(t, Offline.now, Offline.kept, Offline.spotifyPlays) {
+        !(Offline.spotifyPlays && t.uri.startsWith("spotify:")) && Offline.away(Offline.named(t.title, t.artist, t.length))
+    }
     val kind = kinds?.let {
         val q by produceState<String?>(null, t.uri) { value = withContext(KindLane) { it.ofNames(t.title, t.artist, t.uri.substringAfterLast(':')) } }
         // Only what IS here: "No lyrics" on a chart song would claim the sources have none.
         if (q == "syllable" || q == "line") Kinds.label(q) else ""
     }.orEmpty()
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+    val tv = tvRow()
+    Row(Modifier.fillMaxWidth().alpha(if (away) AWAY else 1f).clip(RoundedCornerShape(8.dp))
+        .tvRow(tv) { SongMenu.open = t.ref() }
         .combinedClickable(onClick = onPlay, onLongClick = { SongMenu.open = t.ref() }, onLongClickLabel = "More for ${t.title}")
         .padding(start = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -219,14 +241,14 @@ fun SpRow(t: SpTrack, kinds: Kinds?, lead: String? = null, onPlay: () -> Unit) {
         Art(t.art.ifEmpty { null }, t.art.ifEmpty { null }, 96, t.album, Modifier.size(44.dp), radius = 6.dp)
         TwoLines(t.title, t.artist, Modifier.weight(1f).padding(start = 12.dp))
         if (kind.isNotEmpty()) Badge(kind, modifier = Modifier.padding(start = 8.dp))
-        MoreButton(Mild.t, t.title) { SongMenu.open = t.ref() }
+        MoreButton(Mild.t, t.title, tv) { SongMenu.open = t.ref() }
     }
 }
 
 /** The ⋯ at a song row's end: the song's actions. */
 @Composable
-fun MoreButton(ink: Color, title: String, onClick: () -> Unit) =
-    Box(Modifier.size(40.dp).clip(RoundedCornerShape(20.dp)).clickable(onClick = onClick)
+fun MoreButton(ink: Color, title: String, tv: TvRow? = null, onClick: () -> Unit) =
+    Box(Modifier.size(40.dp).clip(RoundedCornerShape(20.dp)).tvMore(tv).clickable(onClick = onClick)
         .semantics { contentDescription = "More for $title" }, contentAlignment = Alignment.Center) {
         Glyph(Icons.more, 18.dp, ink.copy(alpha = 0.55f))
     }

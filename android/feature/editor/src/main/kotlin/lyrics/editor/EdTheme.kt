@@ -42,6 +42,8 @@ object Ed {
     val duet = Color(0xFF9FE3B8)
     val onAccent = Color(0xFF141419)
     val warn = Color(0xFFE2585F)
+    /** [warn] as words on a dark sheet, light enough to read. */
+    val warnInk = Color(0xFFF08A90)
     /** The desktop's "rose", the accent the new look ships with. */
     var accent by mutableStateOf(Color(0xFFFF6F91))
     val accentDim get() = accent.copy(alpha = 0.22f)

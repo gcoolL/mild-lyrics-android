@@ -1,5 +1,6 @@
 package lyrics.app
 
+import lyrics.document.writeWhole
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -117,7 +118,7 @@ object RadioBrowser {
                 val a = JSONArray()
                 for (r in rows) a.put(JSONObject().put("name", r.name).put("sub", r.sub).put("art", r.art).put("url", r.url)
                     .put("uuid", r.uuid).put("hls", r.hls))
-                file.writeText(a.toString())
+                file.writeWhole(a.toString())
             }
             return kept
         }

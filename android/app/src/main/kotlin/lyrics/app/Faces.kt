@@ -14,6 +14,7 @@ import kotlinx.serialization.json.*
 import lyrics.document.payload
 import lyrics.sources.Net
 import okhttp3.Request
+import java.io.File
 
 /** One credited person: the name the credits print, their picture's URL or "", and their page or "". */
 data class Credited(val name: String, val avatar: String, val url: String = "")
@@ -74,7 +75,35 @@ private fun peopleOf(v: JsonElement?): List<Credited> {
  */
 object Faces {
     private val cache = LruCache<String, Bitmap>(24)
-    private val missing = java.util.Collections.synchronizedSet(HashSet<String>())
+    /** Pictures that are gone for good, by the link a lyric has: their names keep no room for one. */
+    var gone by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    private val DISCORD = Regex("https://cdn\\.discordapp\\.com/(?:avatars|guilds/\\d+/users)/(\\d+)/")
+
+    /** Discord serves animated avatars as gif/webp; the still png is the same face. */
+    private fun still(url: String) = if ("cdn.discordapp.com/" in url) url.replace(Regex("\\.(?:gif|webp)(?=\\?|$)"), ".png") else url
+
+    /**
+     * Other pictures the lyrics [kept] here have for the person of a Discord link, newest first: Discord
+     * drops a link once its picture is changed, and lyrics fetched today still carry such links.
+     */
+    fun others(url: String, kept: File): List<String> {
+        val id = DISCORD.find(url)?.groupValues?.get(1) ?: return emptyList()
+        val link = Regex("https://cdn\\.discordapp\\.com/(?:avatars/$id|guilds/\\d+/users/$id/avatars)/[^\"\\\\\\s]+")
+        return kept.listFiles { f -> f.name.endsWith(".json") }.orEmpty().map { it.lastModified() to it }.sortedByDescending { it.first }
+            .flatMap { (_, f) ->
+                val text = runCatching { f.readText() }.getOrNull()?.takeIf { id in it } ?: return@flatMap emptyList<String>()
+                link.findAll(text).map { still(it.value) }.toList()
+            }.distinct() - still(url)
+    }
+
+    /** The bytes at [url], or null and whether they are gone for good rather than out of reach. */
+    private fun ask(url: String): Pair<ByteArray?, Boolean> = runCatching {
+        Net.client.newCall(Request.Builder().url(url).build()).execute().use { r ->
+            if (r.isSuccessful) r.body?.bytes() to false else null to (r.code == 404 || r.code == 410)
+        }
+    }.getOrDefault(null to false)
 
     /** Everyone credited with a picture, maker first, as (name, URL). */
     fun of(body: JsonObject?): List<Pair<String, String>> {
@@ -83,19 +112,24 @@ object Faces {
         return (makers + uploaders).filter { it.avatar.isNotEmpty() }.map { it.name to it.avatar }.distinct()
     }
 
-    fun load(url: String): Bitmap? {
+    /** The picture at [url], round, or null: gone for good ([gone]), or worth another try later. Blocking. */
+    fun load(url: String, kept: File): Bitmap? {
         if (url.isEmpty()) return null
         cache.get(url)?.let { return it }
-        if (url in missing) return null
-        // Discord serves animated avatars as gif/webp; the still png is the same face.
-        val ask = if ("cdn.discordapp.com/" in url) url.replace(Regex("\\.(?:gif|webp)(?=\\?|$)"), ".png") else url
-        val raw = runCatching {
-            Net.client.newCall(Request.Builder().url(ask).build()).execute().use { r ->
-                if (r.isSuccessful) r.body?.bytes() else null
-            }
-        }.getOrNull()
-        val img = raw?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
-        if (img == null) { missing.add(url); return null }
+        if (url in gone) return null
+        var (raw, lost) = ask(still(url))
+        if (lost) for (other in others(url, kept).take(3)) {
+            val got = ask(other)
+            raw = got.first
+            if (raw != null) break
+            if (!got.second) lost = false       // out of reach: that one may still be it
+        }
+        if (raw == null) {
+            if (lost) synchronized(this) { gone = gone + url }
+            return null
+        }
+        val img = BitmapFactory.decodeByteArray(raw, 0, raw.size)
+        if (img == null) { synchronized(this) { gone = gone + url }; return null }
         val side = 96
         val out = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
@@ -114,9 +148,16 @@ object Faces {
 fun rememberCreditFaces(body: JsonObject?, on: Boolean): List<Pair<String, Bitmap>> {
     val who = remember(body) { Faces.of(body) }
     var faces by remember(who) { mutableStateOf<List<Pair<String, Bitmap>>>(emptyList()) }
+    val kept = File(androidx.compose.ui.platform.LocalContext.current.filesDir, "lyrics")
     LaunchedEffect(who, on) {
-        if (on && who.isNotEmpty()) faces = withContext(Dispatchers.IO) {
-            who.mapNotNull { (name, url) -> Faces.load(url)?.let { name to it } }
+        if (!on || who.isEmpty()) return@LaunchedEffect
+        var wait = 20_000L
+        while (true) {
+            faces = withContext(Dispatchers.IO) { who.mapNotNull { (name, url) -> Faces.load(url, kept)?.let { name to it } } }
+            // The network's fault, not the picture's: again later.
+            if (faces.size + who.count { it.second in Faces.gone } >= who.size) break
+            kotlinx.coroutines.delay(wait)
+            wait = minOf(wait * 2, 3_600_000L)
         }
     }
     return if (on) faces else emptyList()

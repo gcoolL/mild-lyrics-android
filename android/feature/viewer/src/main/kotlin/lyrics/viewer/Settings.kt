@@ -6,6 +6,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import android.content.SharedPreferences
 
+/** The settings whose knobs are decimals, filled as their delegates are made (Settings.number). */
+private val FLOAT_KEYS: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
+
 /**
  * Everything the reader can set, and what it is before they set anything.
  *
@@ -47,12 +50,21 @@ class Settings(context: Context) {
         context.getSharedPreferences("mild-settings", Context.MODE_PRIVATE)
 
     init {
+        // Spicy Lyrics is asked through its relay now, with no key of anyone's (as the desktop
+        // since 2026-12-12): a key kept from an older version is forgotten, not left on the phone.
+        if (prefs.contains("spicy_key")) prefs.edit().remove("spicy_key").apply()
+        // NetEase's word timing on line-timed lyrics has no switch of its own any more (as the
+        // desktop since 2026-12-18): it goes with the sources' NetEase word syncs.
+        if (prefs.contains("ne_graft")) prefs.edit().remove("ne_graft").apply()
+        // Emphasis goes by the word, held at least "Shortest pop" (as the desktop, which dropped
+        // "Hold per syllable" long ago): left at its 0.3s, this one lit single syllables instead.
+        if (prefs.contains("syll_hold")) prefs.edit().remove("syll_hold").apply()
         // "Save power below" used to default to 100%, the desktop's (a laptop's)
         // "always, off the charger" -- on a phone, always saving. A 100 left by
         // that default or by a restored desktop file goes back to the default once.
         if (!prefs.getBoolean("battery_below_v2", false)) {
             prefs.edit().apply {
-                if (prefs.getFloat("battery_below", 0f) >= 100f) remove("battery_below")
+                if (floatOf("battery_below", 0f) >= 100f) remove("battery_below")
                 putBoolean("battery_below_v2", true)
             }.apply()
         }
@@ -131,14 +143,28 @@ class Settings(context: Context) {
     /** How many lines either side of the sung one to keep, or 0 for all. */
     var focus by count("focus", 0)
 
-    /** How long a syllable must be held to be treated as one. */
-    var syllHold by number("syll_hold", 0.3f)
-
     /** How far a word floats off the line once sung, or 0 for not at all. */
     var floatUp by number("float_up", 0.0f)
 
     /** How many turns a word makes while it is sung, or 0 for none. */
     var spin by number("spin", 0.0f)
+
+    /** The desktop's Troll page: every word loose, every line on a cloud, the column a line out,
+     *  the column looking for the lyrics, peppers over the lines, every word bending. */
+    var zeroG by number("zero_g", 0.0f)
+    var clouds by number("clouds", 0.0f)
+    var offByOne by number("off_by_one", 0.0f)
+    var searching by number("searching", 0.0f)
+    var peppers by number("peppers", 0.0f)
+    var jelly by number("jelly", 0.0f)
+    /** The words spelt in element symbols -- one of [lyrics.render.Periodic.MODES]. */
+    var periodic by text("periodic", "off")
+
+    /** Less movement: auto (the phone's own setting), on, off -- `reduce_motion`. */
+    var reduceMotion by text("reduce_motion", "auto")
+
+    /** The dark bands at the top and bottom of the wall -- `vignette`. */
+    var vignette by flag("vignette", true)
 
     /** white, or the album's own tint. */
     var sungColor by text("sung_color", "auto")
@@ -157,6 +183,9 @@ class Settings(context: Context) {
 
     /** Credits at the top of the column instead of under the last line. */
     var creditsTop by flag("credits_top", false)
+
+    /** The credits held at the screen's edge while their own place is out of sight -- `credits_pin`. */
+    var creditsPin by flag("credits_pin", false)
 
     /** Whether a sync's makers are shown with their faces. */
     var creditFaces by flag("credit_faces_on", true)
@@ -205,7 +234,15 @@ class Settings(context: Context) {
     var kawarpScale by number("kawarp_scale", 1.0f)
 
     /** A soft glow around the cover, in the header and on Now Playing. */
+    /** The song's sound quality under its artist: codec, and bit depth or bitrate. */
+    var showQuality by flag("show_quality", true)
+    /** The up-next card over the lyrics: on, seconds left when it shows, seconds it stays, its size. */
+    var upnext by flag("upnext", true)
+    var upnextAt by number("upnext_at", 15f)
+    var upnextFor by number("upnext_for", 8f)
+    /** Visualiser on cover, and which: `art_halo`, `art_viz`. */
     var artHalo by flag("art_halo", false)
+    var artViz by text("art_viz", "halo")
 
     /** Whether to look for an album's motion artwork at all. */
     var motionArt by flag("motion_art", true)
@@ -249,6 +286,9 @@ class Settings(context: Context) {
     /** Keep the screen on while there are words to read. */
     var keepAwake by flag("keep_awake", true)
 
+    /** The TV's layout and remote keys on this device too, while its screen is wide. A TV has them without it. */
+    var tvMode by flag("tv_mode", false)
+
     /** Whether the first-launch walk-through has been seen. */
     var onboarded by flag("onboarded", false)
 
@@ -287,6 +327,8 @@ class Settings(context: Context) {
 
     /** Whether a masked word is shown as it was written. */
     var uncensor by flag("uncensor", true)
+    /** A song file's own lyrics, whatever the sources have. */
+    var fileFirst by flag("file_first", false)
 
     /** Whether the editor's review marks are drawn. */
     var reviewMarks by flag("review_marks", false)
@@ -298,6 +340,9 @@ class Settings(context: Context) {
 
     /** How long before a line the column starts moving to it. */
     var scrollLead by number("scroll_lead", 0.1f)
+
+    /** When the column leaves a line still sung as the next begins: "line end" or "next start". */
+    var scrollWhen by text("scroll_when", "line end")
 
     /** Whether to seek to where we already are after a gapless hand-off. */
     var resync by flag("resync", false)
@@ -355,6 +400,26 @@ class Settings(context: Context) {
     var srcOrder by text("src_order",
         "spicy,apple,amll,unison,netease,kugou,qq,kuwo,lrcred,lrclib,local,genius")
 
+    /**
+     * The desktop's Source list: "simple" (the sources, in order, each with
+     * its switch) or "extended" (Syncs: each source's word, line and unsynced
+     * answers, switched and ordered on their own). "" until picked: extended
+     * for whoever already shaped the Syncs (as on the desktop).
+     */
+    var sourceList by text("source_list", "")
+
+    /** The Syncs order, "source@w,..." ("" for the sources' own), as the desktop keeps it. */
+    var syncOrder by text("sync_order", "")
+
+    /** The Syncs switched off, "source@w,...". */
+    var syncOff by text("sync_off", "")
+
+    /** Every Syncs entry this phone has met, so one that starts off (LRCLIB's word syncs) is switched off once. */
+    var syncKnown by text("sync_known", "")
+
+    /** Tell the walk the sources changed without a source switch moving (Syncs). */
+    fun sourcesChanged() { sourcesGen++ }
+
     fun sourceOn(id: String): Boolean = prefs.getBoolean("src_$id", true)
     fun setSourceOn(id: String, on: Boolean) {
         prefs.edit().putBoolean("src_$id", on).apply()
@@ -374,9 +439,6 @@ class Settings(context: Context) {
     fun blendOn(key: String): Boolean = prefs.getBoolean(key, true)
     fun setBlendOn(key: String, on: Boolean) =
         prefs.edit().putBoolean(key, on).apply()
-
-    /** Whether NetEase's word timing may be grafted onto line-timed lines. */
-    var neGraft by flag("ne_graft", true)
 
     /** How many songs ahead to fetch. */
     var fetchAhead by count("fetch_ahead", 5)
@@ -451,29 +513,36 @@ class Settings(context: Context) {
             }
         }
 
-    private fun number(key: String, fallback: Float) =
-        object : kotlin.properties.ReadWriteProperty<Any?, Float> {
-            override fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>) =
-                prefs.getFloat(key, fallback)
+    // Any number kept under a key, whatever type it was kept as: a preset kept as JSON gave
+    // `1.0` back as the int 1, applying it stored an int, and getFloat threw (the app closed).
+    private fun floatOf(key: String, fallback: Float): Float =
+        (prefs.all[key] as? Number)?.toFloat() ?: (prefs.all[key] as? String)?.toFloatOrNull() ?: fallback
+    private fun intOf(key: String, fallback: Int): Int =
+        (prefs.all[key] as? Number)?.toInt() ?: (prefs.all[key] as? String)?.toIntOrNull() ?: fallback
+
+    private fun number(key: String, fallback: Float): kotlin.properties.ReadWriteProperty<Any?, Float> {
+        FLOAT_KEYS.add(key)
+        return object : kotlin.properties.ReadWriteProperty<Any?, Float> {
+            override fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>) = floatOf(key, fallback)
             override fun setValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>,
                                   value: Float) {
                 // Said aloud only when it changed: a screen reading [changed]
                 // redraws with it, and a write made while drawing must settle.
-                if (prefs.getFloat(key, fallback) == value && prefs.contains(key)) return
+                if (prefs.all[key] is Float && floatOf(key, fallback) == value) return
                 prefs.edit().putFloat(key, value).apply()
                 changed++
             }
         }
+    }
 
     private fun count(key: String, fallback: Int) =
         object : kotlin.properties.ReadWriteProperty<Any?, Int> {
-            override fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>) =
-                prefs.getInt(key, fallback)
+            override fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>) = intOf(key, fallback)
             override fun setValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>,
                                   value: Int) {
                 // Said aloud only when it changed: a screen reading [changed]
                 // redraws with it, and a write made while drawing must settle.
-                if (prefs.getInt(key, fallback) == value && prefs.contains(key)) return
+                if (prefs.all[key] is Int && intOf(key, fallback) == value) return
                 prefs.edit().putInt(key, value).apply()
                 changed++
             }
@@ -518,8 +587,9 @@ class Settings(context: Context) {
         val e = prefs.edit()
         when (value) {
             is Boolean -> e.putBoolean(key, value)
-            is Int -> e.putInt(key, value)
-            is Long -> e.putInt(key, value.toInt())
+            // A whole number for a decimal knob stays a decimal: JSON gives `1.0` back as 1.
+            is Int -> if (prefs.all[key] is Float || key in FLOAT_KEYS) e.putFloat(key, value.toFloat()) else e.putInt(key, value)
+            is Long -> if (prefs.all[key] is Float || key in FLOAT_KEYS) e.putFloat(key, value.toFloat()) else e.putInt(key, value.toInt())
             is Float -> e.putFloat(key, value)
             is Double -> {
                 // An int-valued knob stays an int, or its getter throws.
@@ -565,6 +635,17 @@ class Settings(context: Context) {
     var shelfFaded by flag("home_shelf_faded", true)
     /** auto (follows the connection), on, off (`home_offline`). */
     var offline by text("home_offline", "auto")
+    /** Suggestions and autoplay: songs with word-by-word lyrics first (`home_prefer_wbw`), ones skipped twice left out (`home_drop_skips`). */
+    var preferWbw by flag("home_prefer_wbw", true)
+    var dropSkips by flag("home_drop_skips", true)
+    /** In Offline on, lyrics are still looked up while there is a connection (`home_offline_words`). */
+    var offlineWords by flag("home_offline_words", true)
+    /** How much room songs heard from YouTube are kept in (`home_keep`). */
+    var keepHeard by text("home_keep", "2 GB")
+    /** Songs coming up fetched whole ahead (`home_ahead`); 0 is off. */
+    var songsAhead by count("home_ahead", 2)
+    /** Listen along: what becomes of a song a listener suggests (`home_guests`). */
+    var guests by text("home_guests", "ask")
     /** Files matched to the song they are (`home_identify`). */
     var identify by flag("home_identify", false)
 
@@ -584,12 +665,14 @@ private var themeState: androidx.compose.runtime.MutableState<String>? = null
 
 /** The choices each of the list-valued settings offers. */
 object Choices {
+    val guests = listOf("off", "ask", "add")
     val bg = listOf("art", "kawarp", "mesh", "solid")
     val meshStyle = listOf("blobs", "wash", "veil")
     val viewMode = listOf("regular", "compact")
     val unpauseMode = listOf("measured", "fixed")
     val debug = listOf("off", "minimal", "standard", "full")
     val align = listOf("left", "center", "right")
+    val scrollWhen = listOf("line end", "next start")
     val artSide = listOf("left", "right")
     val roman = listOf("off", "instead", "under")
     val font = listOf("" to "Outfit (bundled)", "system" to "System sans",
@@ -598,9 +681,11 @@ object Choices {
     val sungColor = listOf("white", "album tint")
     val duetColor = listOf("off", "album tint")
     val glowTint = listOf("word", "white")
+    val reduceMotion = listOf("auto", "on", "off")
     val powerSave = listOf("auto", "on", "off")
     val theme = listOf("dark", "light", "system")
     val fade = listOf("off", "smart", "2 s", "4 s", "6 s", "8 s", "12 s")
     val offline = listOf("auto", "on", "off")
+    val keepHeard = listOf("off", "1 GB", "2 GB", "5 GB", "10 GB")
     val fontWhere = listOf("lyrics", "everywhere")
 }

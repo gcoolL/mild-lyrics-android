@@ -213,9 +213,11 @@ private fun leadCap(text: String): String {
  * it.
  *
  * A group that never closes is not a group: its text goes back to the lead with
- * its bracket restored, rather than being silently dropped.
+ * its bracket restored, rather than being silently dropped. 「」 quote a word
+ * the lead sings, so inline they are never a backing vocal. [cap] is NetEase's
+ * own lowercase put right; a file opened from the phone keeps what it says.
  */
-fun splitBacking(syls: List<Syl>): Pair<List<Syl>, List<JsonObject>> {
+fun splitBacking(syls: List<Syl>, cap: Boolean = true): Pair<List<Syl>, List<JsonObject>> {
     val lead = mutableListOf<Syl>()
     val groups = mutableListOf<MutableList<Syl>>()
     var cur: MutableList<Syl>? = null
@@ -227,7 +229,7 @@ fun splitBacking(syls: List<Syl>): Pair<List<Syl>, List<JsonObject>> {
         val y = rest.removeFirst()
         val text = y.text
         if (cur == null) {
-            val at = text.indexOfFirst { it in PAIRS }
+            val at = text.indexOfFirst { it in PAIRS && it != '「' }
             if (at < 0) { lead.add(y); continue }
             val (before, after0) = cut(y, at)
             if (before != null && before.text.isNotBlank()) lead.add(before)
@@ -263,7 +265,7 @@ fun splitBacking(syls: List<Syl>): Pair<List<Syl>, List<JsonObject>> {
         var run = despace(g).filter { it.text.isNotBlank() }
         if (run.isEmpty()) continue
         run = run.toMutableList().also {
-            it[0] = it[0].copy(text = leadCap(it[0].text))
+            if (cap) it[0] = it[0].copy(text = leadCap(it[0].text))
             it[it.size - 1] = it.last().copy(part = false)
         }
         out.add(buildJsonObject {

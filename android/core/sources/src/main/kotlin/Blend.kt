@@ -25,6 +25,9 @@ const val BLEND_TAIL = 0.35
 /** Under this, two ends are the same end and neither is worth arguing over. */
 const val BLEND_HOLD = 0.15
 
+/** How far a donor has to move a line's start before it is credited for it. */
+const val BLEND_LENT = 0.1
+
 /**
  * Whose time sits further than [BLEND_FAR] from every other vote.
  *
@@ -167,12 +170,24 @@ fun blend(base: JsonObject?, words: String, qq: JsonObject?, ne: JsonObject?,
             relay(unaside(lineText(bit[i]), apart), syls, alike(got)) != null
     }
 
+    /** How many of line i's words its pairing times, and how far from the base's own span they sit. */
+    fun timed(m: Map<Int, Int>, its: List<JsonObject>, i: Int): Pair<Int, Double> {
+        val got = m[i]?.let { its.getOrNull(it) }
+        val syls = leadSyls(got)
+        val lent = if (syls.isEmpty()) null else relay(unaside(lineText(bit[i]), apart), syls, alike(got))
+        if (lent.isNullOrEmpty()) return 0 to Double.POSITIVE_INFINITY
+        val bS = lineStart(bit[i]) ?: return lent.size to 0.0
+        val far = Math.abs(lent[0].start - bS) +
+            (lineEnd(bit[i])?.let { e -> Math.abs(lent.maxOf { it.end } - e) } ?: 0.0)
+        return lent.size to far
+    }
+
     val qpairs = if (qit.isNotEmpty()) (pair(bit, qit) ?: emptyMap()) else emptyMap()
     var qmap: MutableMap<Int, Int>? =
         if (qit.isNotEmpty()) timely(qpairs, bit, qit).toMutableMap() else null
     val astrayQ = qpairs.filterKeys { it !in (qmap ?: emptyMap()) }
     if (qit.isNotEmpty() && (qmap?.size ?: 0) < bit.size) {
-        val cutAgain = restream(bit, qit)
+        val cutAgain = onClock(bit, qit, qmap ?: emptyMap(), restream(bit, qit))
         if (cutAgain != null) {
             val map = (qmap ?: mutableMapOf()).toMutableMap()
             val extra = mutableListOf<JsonObject>()
@@ -182,7 +197,11 @@ fun blend(base: JsonObject?, words: String, qq: JsonObject?, ne: JsonObject?,
                 map[i] = qit.size + extra.size - 1
             }
             qmap = map
-            if (extra.isNotEmpty()) qit = qit + extra
+            if (extra.isNotEmpty()) {
+                val (owned, lines) = oneOwner(map, qit + extra, cutAgain, ::timed)
+                qmap = owned
+                qit = lines
+            }
         }
     }
     val steady = wander(bit, qit, qmap ?: emptyMap())
@@ -202,7 +221,7 @@ fun blend(base: JsonObject?, words: String, qq: JsonObject?, ne: JsonObject?,
             timely(pair(bit, sit) ?: emptyMap(), bit, sit).toMutableMap()
         else mutableMapOf()
         if (sit.isNotEmpty() && smap.size < bit.size) {
-            for ((i, got) in (restream(bit, sit) ?: emptyList()).withIndex()) {
+            for ((i, got) in (onClock(bit, sit, smap, restream(bit, sit)) ?: emptyList()).withIndex()) {
                 if (i !in smap && got != null) { sit = sit + got; smap[i] = sit.size - 1 }
             }
         }
@@ -282,7 +301,7 @@ fun blend(base: JsonObject?, words: String, qq: JsonObject?, ne: JsonObject?,
             // A line the spare lent is the spare's doing, not the lead's (the
             // desktop's `_blend`): credited to the lead, a three-way blend whose
             // lead lent no words passed for one that used both.
-            if (rest.isEmpty() || Math.abs(agree(rest) - start) > 1e-6)
+            if (rest.isEmpty() || Math.abs(agree(rest) - start) >= BLEND_LENT)
                 used.add(if (who == "qq" && i in borrowed) "spare" else who)
         }
 
@@ -334,9 +353,9 @@ fun blend(base: JsonObject?, words: String, qq: JsonObject?, ne: JsonObject?,
             if (e != null && was != null) ends[who] = e + (start - was)
         var end = lastEnd(ends.values.toList())
         for (who in listOf("qq", "ne")) {
-            if (who !in ends) continue
-            val rest = ends.filterKeys { it != who }.values.toList()
-            if (rest.isEmpty() || Math.abs((lastEnd(rest) ?: end!!) - end!!) > 1e-6)
+            // A donor that only ended the line sooner (the soonest end wins) is not
+            // credited for it; one whose end is the only end there is, is.
+            if (who in ends && ends.size == 1)
                 used.add(if (who == "qq" && i in borrowed) "spare" else who)
         }
         if (syls.isNotEmpty()) {
@@ -380,10 +399,11 @@ fun blend(base: JsonObject?, words: String, qq: JsonObject?, ne: JsonObject?,
         }
         var bg = (it["Background"] as? JsonArray).orEmpty()
             .mapNotNull { g -> g as? JsonObject }
-        if (asides.isNotEmpty()) bg = bg + asides
-        if (bg.isNotEmpty() && bS != null)
-            new["Background"] = JsonArray(bg.map { g -> slide(g, start - bS) })
-        else if (bg.isNotEmpty()) new["Background"] = JsonArray(bg)
+        if (bS != null) bg = bg.map { g -> slide(g, start - bS) }
+        // The asides are the donor's, on the donor's clock, and move with its
+        // words, not with the base's line ("All We Needed"'s "(cold light)").
+        bg = bg + asides.map { g -> slide(g, qby) }
+        if (bg.isNotEmpty()) new["Background"] = JsonArray(bg)
         out.add(new)
         based.add(bS to bE)
     }
@@ -437,10 +457,10 @@ fun blend(base: JsonObject?, words: String, qq: JsonObject?, ne: JsonObject?,
     doc = doc.edit("Type" to JsonPrimitive(typed),
                    (if (typed == "Static") "Lines" else "Content")
                        to JsonArray(finished))
-    if (doc["SongWriters"] == null) {
-        val writers = payload(neD)["SongWriters"] ?: payload(qqD)["SongWriters"]
-        if (writers != null && writers !is JsonNull)
-            doc = doc.edit("SongWriters" to writers)
+    if (writersOf(doc).isEmpty()) {
+        val writers = writersOf(neD).ifEmpty { writersOf(qqD) }
+        if (writers.isNotEmpty())
+            doc = doc.edit("SongWriters" to JsonArray(writers.map { JsonPrimitive(it) }))
     }
     doc = unlump(doc) ?: doc
     if (steady != null && ("qq" in used || "spare" in used))

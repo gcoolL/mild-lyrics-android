@@ -2,20 +2,18 @@ package lyrics.app
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,27 +29,22 @@ import lyrics.viewer.Settings
 fun UpdateHost(set: Settings) {
     val ctx = LocalContext.current
     Updater.prompt?.let { rel ->
-        AlertDialog(onDismissRequest = { Updater.prompt = null },
-            title = { Text("Mild Lyrics ${rel.shown} is out") },
-            text = { Notes(listOf(rel), heads = false) },
-            confirmButton = { TextButton({ Updater.install(ctx, rel, quiet = false) }) { Text("Update") } },
-            dismissButton = { TextButton({ Updater.prompt = null }) { Text("Later") } })
+        MildDialog("Mild Lyrics ${rel.shown} is out", "Update", cancel = "Later",
+            onConfirm = { Updater.install(ctx, rel, quiet = false) }, onDismiss = { Updater.prompt = null }) {
+            Notes(listOf(rel), heads = false)
+        }
     }
     Updater.news?.let { list ->
         var never by remember { mutableStateOf(false) }
         val close = { if (never) set.showChangelog = false; Updater.news = null }
-        AlertDialog(onDismissRequest = close,
-            title = { Text("What's new in Mild Lyrics ${Updater.version(ctx)}") },
-            text = {
-                Column {
-                    Box(Modifier.weight(1f, fill = false)) { Notes(list, heads = true) }
-                    Row(Modifier.padding(top = 12.dp).clickable { never = !never }, verticalAlignment = Alignment.CenterVertically) {
-                        MildSwitch(never, "Don't show changes after updates") { never = it }
-                        Text("Don't show changes after updates", fontSize = 14.sp, modifier = Modifier.padding(start = 10.dp))
-                    }
+        MildDialog("What's new in Mild Lyrics ${Updater.version(ctx)}", "Close", cancel = "", onConfirm = close, onDismiss = close,
+            foot = {
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp).heightIn(min = 40.dp).clickable { never = !never }, verticalAlignment = Alignment.CenterVertically) {
+                    MildSwitch(never, "Don't show changes after updates") { never = it }
+                    Text("Don't show changes after updates", color = Mild.t(0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                         modifier = Modifier.padding(start = 10.dp))
                 }
-            },
-            confirmButton = { TextButton(close) { Text("Close") } })
+            }) { Notes(list, heads = true) }
     }
 }
 
@@ -61,30 +54,71 @@ private fun Notes(list: List<Releases.Release>, heads: Boolean) {
         buildAnnotatedString {
             list.forEachIndexed { i, r ->
                 if (i > 0) append("\n\n")
-                if (heads) { withStyle(SpanStyle(fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)) { append(r.name) }; append("\n") }
+                // (one release's name says no more than the dialog's own title)
+                if (heads && list.size > 1) { withStyle(SpanStyle(fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)) { append(r.name) }; append("\n") }
                 append(rendered(Releases.markdown(r.notes).trim().ifEmpty { "No notes." }))
             }
         }
     }
-    Text(text, fontSize = 14.5.sp, modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()))
+    Reading(text)
+}
+
+/** Text to read through in a dialog: release notes, a licence. */
+@Composable
+internal fun Reading(text: AnnotatedString) =
+    Text(text, color = Mild.t(0.85f), fontSize = 14.5.sp, lineHeight = 21.sp, fontWeight = FontWeight.Medium)
+
+/**
+ * A licence file for a phone's width: its lines are wrapped for a terminal, twice what fits here, so
+ * every second one broke off after a word or two. Lines of one paragraph are joined; a heading, a list's
+ * entry, a link and a copyright line keep their own. Not a word is changed.
+ */
+internal fun reflowed(text: String): String {
+    val own = Regex("^(#{1,6} |[-*•] |\\d+\\. |[a-z]\\) |\\([a-z0-9]+\\) |<|https?://|Copyright |Licensed |By |Everyone )")
+    val number = Regex("^\\d+\\. [A-Z].*\\.$")
+    return text.replace("\r", "").split(Regex("\n(?:[ \t]*\n)+")).mapNotNull { para ->
+        val lines = para.lines().filter { it.isNotBlank() }
+        if (lines.isEmpty()) return@mapNotNull null
+        // Set in the middle of the page, or a section's number and name alone: a heading.
+        if (lines.all { it.length - it.trimStart().length >= 12 }) return@mapNotNull lines.joinToString("\n") { "## " + it.trim() }
+        if (lines.size == 1 && number.matches(lines[0].trim()) && lines[0].startsWith("  ")) return@mapNotNull "## " + lines[0].trim()
+        buildString {
+            var last = ""
+            for (raw in lines) {
+                val line = raw.trim()
+                if (isNotEmpty()) append(if (own.containsMatchIn(line) || last.startsWith("#") || last.startsWith("<") && last.endsWith(">")) "\n" else " ")
+                append(line)
+                last = line
+            }
+        }
+    }.joinToString("\n\n")
 }
 
 /** Just enough markdown for release notes: headings, bullets, **bold**, *italics*, `code`, [links](...) as their text. */
 internal fun rendered(md: String): AnnotatedString = buildAnnotatedString {
     val lines = md.replace("\r", "").replace(Regex("\n{3,}"), "\n\n").lines()
+    val bullet = Regex("^(\\s*)[-*+]\\s+")
+    fun listed(n: Int) = lines.getOrNull(n)?.let { it.trim() != "---" && bullet.containsMatchIn(it) } == true
     lines.forEachIndexed { n, raw ->
-        if (n > 0) append("\n")
+        // A list's entry is a paragraph of its own, so what wraps stands under its words; a
+        // paragraph starts a line by itself.
+        if (n > 0 && !listed(n) && !listed(n - 1)) append("\n")
         var line = raw.trimEnd()
+        // Between two lists an empty line needs something in it to be a paragraph at all.
+        if (line.isEmpty() && (n == 0 || listed(n - 1)) && listed(n + 1)) { append(" "); return@forEachIndexed }
         val head = Regex("^#{1,6}\\s+").find(line)
         if (head != null) {
             withStyle(SpanStyle(fontWeight = FontWeight.ExtraBold)) { inline(line.substring(head.range.last + 1)) }
             return@forEachIndexed
         }
-        Regex("^(\\s*)[-*+]\\s+").find(line)?.let { m ->
-            append(" ".repeat(m.groupValues[1].length) + "•  ")
-            line = line.substring(m.range.last + 1)
-        }
         if (line.trim() == "---") { append("—"); return@forEachIndexed }
+        if (listed(n)) {
+            val m = bullet.find(line)!!
+            val deep = m.groupValues[1].length * 6
+            line = line.substring(m.range.last + 1)
+            withStyle(ParagraphStyle(textIndent = TextIndent(deep.sp, (deep + 13).sp))) { append("•  "); inline(line) }
+            return@forEachIndexed
+        }
         inline(line)
     }
 }

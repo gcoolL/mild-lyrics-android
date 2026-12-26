@@ -108,10 +108,14 @@ class YouTubeMusic : Streamer {
             .mapNotNull { it.asTrack() }
     }.getOrDefault(emptyList())
 
-    override fun resolve(track: Track): String? = runCatching {
+    override fun resolve(track: Track): String? = link(track, plain = false)
+    override fun plain(track: Track): String? = link(track, plain = true)
+
+    private fun link(track: Track, plain: Boolean): String? = runCatching {
         ready
-        val info = StreamInfo.getInfo(service, track.uri)
-        bestAudio(info.audioStreams).also {
+        // By the page's own site: a pasted link's songs stream from SoundCloud and Bandcamp too.
+        val info = StreamInfo.getInfo(NewPipe.getServiceByUrl(track.uri), track.uri)
+        ((if (plain) bestAudio(info.audioStreams.filter { it.format == org.schabi.newpipe.extractor.MediaFormat.M4A }) else null) ?: bestAudio(info.audioStreams)).also {
             if (it == null) android.util.Log.w("MildStream", "no progressive audio among ${info.audioStreams.size} streams " +
                 info.audioStreams.joinToString { s -> s.deliveryMethod.name })
         }?.let { it.content ?: it.url }
@@ -119,6 +123,7 @@ class YouTubeMusic : Streamer {
 
     override fun related(track: Track): List<Track> = runCatching {
         ready
+        if ("youtu" !in track.uri) return emptyList()
         // A watch page's "related" is YouTube's, not YouTube Music's: next to
         // a song it happily offers gaming videos, vlogs and music videos. Only
         // uploads from an artist's auto-made "- Topic" channel are taken --
@@ -141,6 +146,44 @@ class YouTubeMusic : Streamer {
     private fun bestAudio(streams: List<AudioStream>): AudioStream? =
         streams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
             .maxByOrNull { it.averageBitrate.takeIf { b -> b > 0 } ?: it.bitrate }
+}
+
+/** A page of uploads: a song by itself, or a playlist or set with its songs. */
+data class Upload(val title: String, val by: String, val url: String, val art: String, val seconds: Long)
+
+/**
+ * SoundCloud's songs and sets and YouTube's playlists, for pasted links: the
+ * part of the desktop's `pasted_links` that asks yt-dlp. Blocking; throws
+ * where the site does not answer.
+ */
+object Uploads {
+    private fun art(images: List<org.schabi.newpipe.extractor.Image>?) =
+        images.orEmpty().maxByOrNull { it.width }?.url.orEmpty()
+
+    fun one(url: String): Upload {
+        ready
+        val i = StreamInfo.getInfo(NewPipe.getServiceByUrl(url), url)
+        return Upload(i.name.orEmpty(), i.uploaderName.orEmpty(), url, art(i.thumbnails), i.duration.coerceAtLeast(0))
+    }
+
+    /** The list itself (its url "" and seconds 0), and its first [most] songs. */
+    fun list(url: String, most: Int = 100): Pair<Upload, List<Upload>> {
+        ready
+        val site = NewPipe.getServiceByUrl(url)
+        val info = org.schabi.newpipe.extractor.playlist.PlaylistInfo.getInfo(site, url)
+        val rows = info.relatedItems.toMutableList()
+        var next = info.nextPage
+        while (rows.size < most && org.schabi.newpipe.extractor.Page.isValid(next)) {
+            val more = runCatching { org.schabi.newpipe.extractor.playlist.PlaylistInfo.getMoreItems(site, url, next) }.getOrNull() ?: break
+            if (more.items.isEmpty()) break
+            rows += more.items
+            next = more.nextPage
+        }
+        val songs = rows.take(most).filter { it.duration != 0L }.map {      // a deleted or private one has no length
+            Upload(it.name.orEmpty(), it.uploaderName.orEmpty(), it.url.orEmpty(), art(it.thumbnails), it.duration.coerceAtLeast(0))
+        }
+        return Upload(info.name.orEmpty(), info.uploaderName.orEmpty(), "", art(info.thumbnails), 0) to songs
+    }
 }
 
 /** One search result as a track, if it is one. */

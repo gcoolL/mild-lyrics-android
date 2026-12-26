@@ -87,6 +87,14 @@ fun DevicePicker(connect: ConnectHost, onSettings: () -> Unit, onClose: () -> Un
                     else if (!d.here && !d.online) Pill("Forget", false) { s.forgetDevice(d.d) }
                 }
             }
+            // Heard on this Wi-Fi, but under another code: a device paired elsewhere since, so
+            // neither sees the other. Said, where it used to be silence.
+            val others = s.otherDevices()
+            if (others > 0) {
+                Text(if (others == 1) "A device on this Wi-Fi uses another code. Pair it again to see it here."
+                     else "$others devices on this Wi-Fi use another code. Pair them again to see them here.",
+                     color = Mild.t(0.6f), fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp))
+            }
         }
     }
 }

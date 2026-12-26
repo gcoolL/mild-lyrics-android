@@ -4,6 +4,7 @@ import kotlinx.serialization.json.*
 import lyrics.document.parseTtml
 import java.net.URI
 import java.util.Base64
+import java.util.concurrent.FutureTask
 
 /**
  * BiniLyrics -- Apple Music's TTML, reached by a different key.
@@ -60,7 +61,7 @@ private val APPLE_ASSET = Regex("/assets/index[^\"']*?\\.js")
 private val APPLE_NAMES = Regex("\\s*(?:,|&| and )\\s*")
 
 fun appleNames(who: String?): List<String> =
-    APPLE_NAMES.split(who ?: "").map { it.trim() }.filter { it.isNotEmpty() }
+    APPLE_NAMES.split(who ?: "").map { it.trim() }.filterNot { noWriter(it) }
 
 /**
  * One catalogue request, or null.
@@ -69,17 +70,21 @@ fun appleNames(who: String?): List<String> =
  * same catalogue either way -- the same recordings under the same ISRCs -- but
  * each storefront writes the names in its own language, which is the whole
  * reason for asking a second one. See [NATIVE_STORE].
+ *
+ * A key Apple does not take is no fault: it goes to [refused]. Anything else but an answer is one.
  */
-internal fun Http.amp(token: String, path: String, store: String = ""): JsonObject? {
+internal fun Http.amp(token: String, path: String, store: String = "", refused: (() -> Unit)? = null): JsonObject? {
     if (token.isEmpty()) return null
     val where = if (store.isEmpty()) APPLE_AMP else "$APPLE_CATALOG/$store"
-    val blob = get("$where/$path", "application/json", mapOf(
+    val r = fetch("$where/$path", mapOf(
         "Authorization" to "Bearer $token",
         "Origin" to "https://music.apple.com",
         "Referer" to "https://music.apple.com/",
         "User-Agent" to APPLE_UA,
     )) ?: return null
-    return runCatching { Json.parseToJsonElement(blob.decodeToString()) as? JsonObject }
+    if (r.status == 401 || r.status == 403) { refused?.invoke(); return null }
+    if (r.status != 200) { if (r.status !in MISSED) blame("HTTP ${r.status}"); return null }
+    return runCatching { Json.parseToJsonElement(r.body!!.decodeToString()) as? JsonObject }
         .getOrNull()
 }
 
@@ -95,33 +100,46 @@ internal fun Http.amp(token: String, path: String, store: String = ""): JsonObje
  * for a lookup of one field, which is why the answer is kept with the expiry
  * Apple stamped into it. On a phone it belongs behind a wifi check.
  */
-/** When the last token fetch failed; a failed fetch is not tried again for a while. */
-@Volatile private var tokenFailedAt = 0L
-private const val TOKEN_RETRY_MS = 10 * 60_000L
+/** Until when no key is read again, one having failed to be (ms). */
+@Volatile private var tokenRest = 0L
+/** After a page that would not come, and after a script of megabytes that gave no key. */
+private const val TOKEN_REST_MS = 60_000L
+private const val TOKEN_REST_LONG_MS = 10 * 60_000L
 private val tokenLock = Any()
 
-internal fun appleToken(http: Http, store: Store, force: Boolean = false): String = synchronized(tokenLock) {
-    appleTokenLocked(http, store, force)
+/** For the tests: a key may be read again at once. */
+internal fun appleTokenRested() { tokenRest = 0L }
+
+/**
+ * The key held, while it lasts; a new one is read only where there is none, or where Apple refused
+ * the one held ([stale]). Any other failure used to read a new one too, megabytes each time, and a
+ * failed read then put a key that was still good out of use for ten minutes.
+ */
+internal fun appleToken(http: Http, store: Store, stale: String = ""): String = synchronized(tokenLock) {
+    val held = runCatching { store.read(TOKEN_KEY)?.let { Json.parseToJsonElement(it).jsonObject } }.getOrNull()
+    if (held != null && held.textOf("token").isNotEmpty() && held.textOf("token") != stale &&
+        held.numOf("exp") > System.currentTimeMillis() / 1000.0 + 3600) return held.textOf("token")
+    if (System.currentTimeMillis() < tokenRest) {
+        http.blame("no key for Apple's catalogue")
+        return ""
+    }
+    readToken(http, store)
 }
 
-private fun appleTokenLocked(http: Http, store: Store, force: Boolean): String {
-    // One page and a script bundle of several megabytes: on a phone that
-    // fails often, and a failure repeated per storefront per walk was six
-    // bundle downloads in a row. So a failure is remembered.
-    if (System.currentTimeMillis() - tokenFailedAt < TOKEN_RETRY_MS) return ""
-    if (!force) {
-        runCatching {
-            val got = store.read(TOKEN_KEY)?.let { Json.parseToJsonElement(it).jsonObject }
-            if (got != null && got.numOf("exp") > System.currentTimeMillis() / 1000.0 + 3600) {
-                return got.textOf("token")
-            }
+private fun readToken(http: Http, store: Store): String {
+    /** A walk that was dropped proves nothing: the next one may read at once. */
+    fun none(rest: Long): String {
+        if (http.wanted) {
+            tokenRest = System.currentTimeMillis() + rest
+            http.blame("no key for Apple's catalogue")
         }
+        return ""
     }
     val html = http.get("https://music.apple.com/us/browse", "text/html",
-        mapOf("User-Agent" to APPLE_UA, PATIENT to "1"))?.decodeToString()
-        ?: run { tokenFailedAt = System.currentTimeMillis(); return "" }
+        mapOf("User-Agent" to APPLE_UA, PATIENT to "1"))?.decodeToString() ?: return none(TOKEN_REST_MS)
 
     for (js in APPLE_ASSET.findAll(html).map { it.value }.distinct().take(3)) {
+        if (!http.wanted) return ""
         val src = http.get("https://music.apple.com$js", "text/javascript",
             mapOf("User-Agent" to APPLE_UA, PATIENT to "1"))?.decodeToString() ?: continue
         for (tok in APPLE_JWT.findAll(src).map { it.value }.distinct().sortedBy { it.length }) {
@@ -139,31 +157,41 @@ private fun appleTokenLocked(http: Http, store: Store, force: Boolean): String {
                     put("token", tok); put("exp", exp)
                 }.toString())
             }
-            tokenFailedAt = 0L
+            tokenRest = 0L
             return tok
         }
     }
-    tokenFailedAt = System.currentTimeMillis()
-    return ""
+    return none(TOKEN_REST_LONG_MS)
 }
 
-/** One storefront's answer to one search, as its rows' attributes. */
-internal fun appleSearch(http: Http, store: Store, term: String,
-                        where: String): List<JsonObject> {
-    val q = qs("term" to term, "types" to "songs", "limit" to 10, "extend" to "isrc")
+/** One catalogue request under the key held, and once more under a new one where Apple refused that. Null: not answered. */
+fun appleAsk(http: Http, store: Store, path: String, where: String = ""): JsonObject? {
     val tok = appleToken(http, store)
-    if (tok.isEmpty()) return emptyList()
-    var got = http.amp(tok, "search?$q", where)
-    // A stored token Apple no longer takes is fetched afresh ONCE; a token
-    // that was just fetched and still refused is not fetched a second time.
-    if (got == null && tokenFailedAt == 0L) {
-        val fresh = appleToken(http, store, force = true)
-        if (fresh.isNotEmpty() && fresh != tok) got = http.amp(fresh, "search?$q", where)
-    }
-    val rows = (((got?.get("results") as? JsonObject)?.get("songs") as? JsonObject)
-        ?.get("data") as? JsonArray)?.filterIsInstance<JsonObject>() ?: emptyList()
-    return rows.mapNotNull { it["attributes"] as? JsonObject }
+    var refused = false
+    val got = http.amp(tok, path, where) { refused = true }
+    if (!refused) return got
+    // Refused under a new key as well is a failure, and said.
+    return http.amp(appleToken(http, store, stale = tok), path, where) { http.blame("Apple refused the key") }
 }
+
+/** One storefront's answer to one search, as its rows' attributes; null where it could not be asked. */
+internal fun appleRows(http: Http, store: Store, term: String, where: String, limit: Int = 10): List<JsonObject>? {
+    val q = qs("term" to term, "types" to "songs", "limit" to limit, "extend" to "isrc") + "&include[songs]=artists,albums"
+    val got = appleAsk(http, store, "search?$q", where) ?: return null
+    val rows = (((got["results"] as? JsonObject)?.get("songs") as? JsonObject)
+        ?.get("data") as? JsonArray)?.filterIsInstance<JsonObject>() ?: emptyList()
+    return rows.mapNotNull { row ->
+        val at = row["attributes"] as? JsonObject ?: return@mapNotNull null
+        // The album row: a song's own releaseDate is the recording's, the same on every compilation.
+        val album = ((((row["relationships"] as? JsonObject)?.get("albums") as? JsonObject)?.get("data") as? JsonArray)
+            ?.firstOrNull() as? JsonObject)?.get("attributes") as? JsonObject ?: return@mapNotNull at
+        JsonObject(at + mapOf("_compilation" to (album["isCompilation"] ?: JsonPrimitive(false)),
+            "_album_date" to JsonPrimitive(album.textOf("releaseDate")), "_album_artist" to JsonPrimitive(album.textOf("artistName"))))
+    }
+}
+
+internal fun appleSearch(http: Http, store: Store, term: String, where: String, limit: Int = 10): List<JsonObject> =
+    appleRows(http, store, term, where, limit) ?: emptyList()
 
 /**
  * Recordings both writings of the catalogue agree about, by ISRC.
@@ -192,14 +220,39 @@ private fun confirmed(named: Map<String, JsonObject>, billed: Map<String, JsonOb
         .mapIndexed { n, at -> Triple(0 to gap(at), at, n) }
 }
 
-/** What Apple Music knows about this track: its ISRCs and its writers. */
-internal fun appleSong(meta: Track, http: Http, store: Store): Pair<List<String>, List<String>> {
+/** What Apple Music knows about a track: its ISRCs, its writers, and the ISRCs of another guest's cut of it. */
+internal data class AppleSong(val isrcs: List<String> = emptyList(), val writers: List<String> = emptyList(),
+                              val others: List<String> = emptyList(),
+                              /** Apple could not be asked. */
+                              val unasked: Boolean = false)
+
+/** Catalogue answers of this walk's songs: both of [fromBini]'s doors ask, and the writers after them. */
+private val songs = object : LinkedHashMap<String, FutureTask<AppleSong>>() {
+    override fun removeEldestEntry(e: Map.Entry<String, FutureTask<AppleSong>>) = size > 8
+}
+
+/** [askApple], asked once for a song however many callers want it at the same time. */
+internal fun appleSong(meta: Track, http: Http, store: Store): AppleSong {
+    val key = "${System.identityHashCode(http)}|${norm(meta.title)}|${norm(meta.artist)}|${Math.round(meta.length)}"
+    val made = FutureTask { askApple(meta, http, store) }
+    val task = synchronized(songs) { songs[key] ?: made.also { songs[key] = it } }
+    if (task === made) made.run()
+    val got = try { task.get() } catch (e: java.util.concurrent.ExecutionException) { null }
+    // Nothing found may be a search that failed: the next song's walk asks again.
+    if (got == null || got.isrcs.isEmpty()) synchronized(songs) { if (songs[key] === task) songs.remove(key) }
+    // Filed against whoever asked first; the others that shared the ask were let down as well.
+    if (task !== made && got?.unasked == true) http.blame("Apple Music could not be asked")
+    return got ?: AppleSong()
+}
+
+private fun askApple(meta: Track, http: Http, store: Store): AppleSong {
     val title = meta.title.trim()
     val artist = meta.artist.trim()
-    if (title.isEmpty()) return emptyList<String>() to emptyList()
+    if (title.isEmpty()) return AppleSong()
 
     val term = "$artist $title".trim()
-    val reads = mutableListOf(appleSearch(http, store, term, ""))
+    val first = appleRows(http, store, term, "")
+    val reads = mutableListOf(first ?: emptyList())
     for (where in nativeStores(title, artist)) {
         val rows = appleSearch(http, store, term, where)
         if (rows.isNotEmpty()) reads.add(rows)
@@ -249,7 +302,31 @@ internal fun appleSong(meta: Track, http: Http, store: Store): Pair<List<String>
         if (writers.isEmpty() && !odd) writers = appleNames(at.textOf("composerName"))
     }
     if (writers.isEmpty() && hits.isNotEmpty()) writers = appleNames(hits[0].second.textOf("composerName"))
-    return isrcs.ifEmpty { guested } to writers
+    return AppleSong(isrcs.ifEmpty { guested }, writers, if (isrcs.isNotEmpty()) guested else emptyList(),
+                     unasked = first == null)
+}
+
+/** Where a recording was first issued, from its ISRC, to the storefront that writes its names there: `ISRC_HOME`. */
+private val ISRC_HOME = mapOf("JP" to "jp", "KR" to "kr", "TW" to "tw", "HK" to "hk")
+
+/**
+ * The song's names as its home storefront writes them, where the player gave them translated or
+ * romanised ("New Genesis" for 新時代) -- the desktop's `native_names`. Null where it has none.
+ */
+fun nativeNames(meta: Track, http: Http, store: Store = NoStore): Spelling? {
+    val title = meta.title.trim(); val artist = meta.artist.trim()
+    if (title.isEmpty() || nativeStores(title, artist).isNotEmpty()) return null
+    for (code in appleSong(meta, http, store).isrcs.take(2)) {
+        val where = ISRC_HOME[code.take(2)] ?: continue
+        val got = appleAsk(http, store, "songs?filter[isrc]=" + java.net.URLEncoder.encode(code, "UTF-8"), where)
+        val at = (got?.get("data") as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonObject)?.get("attributes") as? JsonObject }
+            .filter { it.textOf("name").isNotEmpty() && near(it.numOf("durationInMillis") / 1000.0, meta.length) }
+            .minByOrNull { Math.abs(it.numOf("durationInMillis") / 1000.0 - meta.length) } ?: continue
+        val named = Spelling(at.textOf("artistName").ifEmpty { artist }, at.textOf("name"))
+        if (norm(named.track) != norm(title) || norm(named.artist) != norm(artist)) return named
+    }
+    return null
 }
 
 private fun Http.biniRows(q: String): List<JsonObject> {
@@ -265,11 +342,11 @@ private fun Http.biniRows(q: String): List<JsonObject> {
  * [checked] says the rows came back from a query that only matched on the words
  * in a name, so the title and the duration are looked at again here. Rows
  * fetched by ISRC are not checked: the ISRC IS the check, and a stricter one
- * than any string comparison.
+ * than any string comparison. Gives (TTML URL, timing_type).
  */
 internal fun biniPick(rows: List<JsonObject>, title: String, want: Double,
-                      checked: Boolean): String {
-    var best: Pair<Pair<Int, Double>, String>? = null
+                      checked: Boolean): Pair<String, String> {
+    var best: Pair<Pair<Int, Double>, Pair<String, String>>? = null
     for (row in rows) {
         val url = row.textOf("lyricsUrl")
         if (url.isEmpty()) continue
@@ -279,9 +356,9 @@ internal fun biniPick(rows: List<JsonObject>, title: String, want: Double,
             (if (want > 0) -Math.abs(row.numOf("duration") - want) else 0.0)
         if (best == null || score.first > best!!.first.first ||
             (score.first == best!!.first.first && score.second > best!!.first.second)
-        ) best = score to url
+        ) best = score to (url to row.textOf("timing_type").lowercase())
     }
-    return best?.second ?: ""
+    return best?.second ?: ("" to "")
 }
 
 fun fromBini(meta: Track, http: Http, store: Store = NoStore, isrc: String = "",
@@ -299,7 +376,7 @@ fun fromBini(meta: Track, http: Http, store: Store = NoStore, isrc: String = "",
     val doors = parallel<List<JsonObject>>(listOf(
         {
             val codes = if (isrc.isNotEmpty()) listOf(isrc)
-                        else appleSong(meta, http, store).first
+                        else appleSong(meta, http, store).isrcs
             // Every pressing's rows, merged, until one of them is word-timed:
             // the codes are the same lyric issued more than once, and the
             // question between them is which is better TIMED -- the desktop's
@@ -313,16 +390,22 @@ fun fromBini(meta: Track, http: Http, store: Store = NoStore, isrc: String = "",
         },
         {
             if (isrc.isNotEmpty() || title.isEmpty() || artist.isEmpty()) emptyList()
-            else http.biniRows(qs("track" to title, "artist" to artist,
-                "album" to meta.album,
-                "duration" to (if (want > 0) pyRound(want) else null)))
+            else {
+                // No album: an edition's name ("Long Way Down (Deluxe)") misses Apple's
+                // "Long Way Down" outright. Rows are checked by title and length.
+                val rows = http.biniRows(qs("track" to title, "artist" to artist,
+                    "duration" to (if (want > 0) pyRound(want) else null)))
+                // Rows carry no byline: Apple's codes for another guest's cut are dropped (Enemy with JID).
+                val others = appleSong(meta, http, store).others
+                rows.filter { it.textOf("isrc").uppercase() !in others }
+            }
         },
     ), walk)
     val byIsrc = doors[0] ?: emptyList()
     val byName = doors[1] ?: emptyList()
 
     for ((which, rows) in listOf("isrc" to byIsrc, "named" to byName)) {
-        val url = biniPick(rows, title, want, checked = which == "named")
+        val (url, said) = biniPick(rows, title, want, checked = which == "named")
         if (url.isEmpty()) continue
         // Followed only while it stays on the host that named it: a document
         // is worth having, a redirect somewhere else is not.
@@ -336,7 +419,11 @@ fun fromBini(meta: Track, http: Http, store: Store = NoStore, isrc: String = "",
         val urls = (if (ISRC_RE.matches(code)) listOf("$BINI_STORE/$code.ttml") else emptyList()) + url
         for (at in urls) {
             val raw = http.get(at, "application/xml") ?: continue
-            parseTtml(raw.decodeToString())?.let { return it }
+            val doc = parseTtml(raw.decodeToString()) ?: continue
+            // The row keeps Apple's own level; word timing beyond it is
+            // lrc.red's model, which is that source's, not Apple's.
+            if (said != "word" && quality(doc) == "syllable") break
+            return doc
         }
     }
     return null
@@ -344,23 +431,19 @@ fun fromBini(meta: Track, http: Http, store: Store = NoStore, isrc: String = "",
 
 /** Apple Music's songwriter credit, one name each -- `apple_writers`. */
 fun appleWriters(meta: Track, http: Http, store: Store = NoStore): List<String> =
-    runCatching { appleSong(meta, http, store).second }.getOrDefault(emptyList())
+    runCatching { appleSong(meta, http, store).writers }.getOrDefault(emptyList())
 
 /** A catalogue's card for a track: its cover, album and whether it is marked explicit. */
-data class Card(val album: String = "", val art: String = "", val explicit: Boolean? = null, val from: String = "")
+data class Card(val album: String = "", val art: String = "", val explicit: Boolean? = null, val from: String = "",
+                /** The catalogue's own names for the song, where it gave them. */
+                val title: String = "", val artist: String = "", val length: Double = 0.0)
 
-/** Apple Music's card for this track, or null -- `apple_card`. */
+/** Apple Music's card for this track, or null -- `apple_card`: with the song's own album, not a compilation's ([songHome]). */
 fun appleCard(meta: Track, http: Http, store: Store = NoStore): Card? {
-    val title = meta.title.trim()
-    val artist = meta.artist.trim()
-    if (title.isEmpty()) return null
-    val rows = runCatching { appleSearch(http, store, "$artist $title".trim(), "") }.getOrDefault(emptyList())
-    val hit = rows.firstOrNull { at ->
-        sameSong(at.textOf("name"), title) && sameArtist(at.textOf("artistName"), artist).second &&
-            near(at.numOf("durationInMillis") / 1000.0, meta.length)
-    } ?: return null
-    val art = ((hit["artwork"] as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull.orEmpty()
-        .replace("{w}", "600").replace("{h}", "600")
+    val home = runCatching { songHome(meta, http, store) }.getOrNull() ?: return null
+    val hit = home.row?.takeIf { near(it.numOf("durationInMillis") / 1000.0, meta.length) } ?: return null
     val rating = hit.textOf("contentRating")
-    return Card(hit.textOf("albumName"), art, if (rating.isEmpty()) null else rating == "explicit", "Apple Music")
+    return Card(home.album.ifEmpty { hit.textOf("albumName") }, home.art.ifEmpty { appleArt(hit["artwork"] as? JsonObject) },
+                if (rating.isEmpty()) null else rating == "explicit", "Apple Music",
+                hit.textOf("name"), hit.textOf("artistName"), hit.numOf("durationInMillis") / 1000.0)
 }

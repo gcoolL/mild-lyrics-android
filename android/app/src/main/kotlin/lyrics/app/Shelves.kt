@@ -1,5 +1,6 @@
 package lyrics.app
 
+import lyrics.document.writeWhole
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,6 +36,17 @@ class Likes private constructor(context: Context) {
     fun has(title: String, artist: String): Boolean {
         @Suppress("UNUSED_EXPRESSION") version
         return prefs.contains(songKey(title, artist))
+    }
+
+    /** A liked song goes by other names now: its heart stays with it, where it was in the list. */
+    fun renamed(title: String, artist: String, newTitle: String, newArtist: String, album: String) {
+        val old = songKey(title, artist); val key = songKey(newTitle, newArtist)
+        if (newTitle.isEmpty() || !prefs.contains(old)) return
+        val at = prefs.getLong(old, System.currentTimeMillis())
+        prefs.edit().remove(old).putLong(key, at).apply()
+        names.edit().remove(old).putString(key, "$newTitle\u0001$newArtist\u0001$album").apply()
+        version++
+        lyrics.player.Hearts.changed()
     }
 
     /** The names behind the keys, so a heart given in another player can be listed too. */
@@ -89,14 +101,23 @@ class Likes private constructor(context: Context) {
  * the network -- a library list that asked twelve sources per row would be a
  * very slow list.
  */
-class Kinds(context: Context) {
+class Kinds(private val context: Context) {
     private val kept = DocCache(File(context.filesDir, "lyrics"))
     private val local = Local(context)
     private val known = ConcurrentHashMap<Long, String>()
 
+    /** The best copy at hand, the ones in the song's own file included. */
+    private fun bodyOf(t: Track): kotlinx.serialization.json.JsonObject? {
+        val held = local.find(t.title, t.artist)?.first ?: kept.peek(songKey(t.title, t.artist))
+        fun rank(b: kotlinx.serialization.json.JsonObject?) = FileWords.RANK[runCatching { quality(b) }.getOrDefault("none")] ?: 0
+        if (t.id < 0 || rank(held) == FileWords.RANK["syllable"]) return held
+        val own = FileWords.read(context, t)?.first
+        return if (rank(own) > rank(held)) own else held
+    }
+
     /** "syllable", "line", "static" or "none". Blocking: call off the main thread. */
     fun of(t: Track): String = known.getOrPut(t.id) {
-        val body = local.find(t.title, t.artist)?.first ?: kept.peek(songKey(t.title, t.artist))
+        val body = bodyOf(t)
         runCatching { quality(body) }.getOrDefault("none")
     }
 
@@ -109,7 +130,7 @@ class Kinds(context: Context) {
      * ("100%", "82%"), "Line" for a line-timed copy, or "" for none. Blocking.
      */
     fun coverage(t: Track): String = covered.getOrPut(t.id) {
-        val body = local.find(t.title, t.artist)?.first ?: kept.peek(songKey(t.title, t.artist)) ?: return@getOrPut ""
+        val body = bodyOf(t) ?: return@getOrPut ""
         val rows = runCatching { lyrics.document.items(lyrics.document.payload(body)) }.getOrDefault(emptyList())
         if (rows.isEmpty()) return@getOrPut ""
         val worded = rows.count { item ->
@@ -268,9 +289,18 @@ object Suggest {
  */
 class Heard private constructor(context: Context) {
     data class Row(val title: String, val artist: String, val album: String, val who: String,
-                   val at: Long, val tid: String, val art: String, val length: Double)
+                   val at: Long, val tid: String, val art: String, val length: Double,
+                   /** Left early after all: a skip, not a play. */
+                   val skip: Boolean = false)
+    /** A song left within [SKIP_BEFORE] seconds: the desktop's `skip` rows, in a file of their own. */
+    data class Skip(val title: String, val artist: String, val at: Long)
 
     private val file = File(context.filesDir, "heard.json")
+    private val skipFile = File(context.filesDir, "skips.json")
+    private var skips: List<Skip> = runCatching {
+        val a = org.json.JSONArray(skipFile.readText())
+        (0 until a.length()).map { a.getJSONObject(it) }.map { Skip(it.getString("title"), it.optString("artist"), it.optLong("at")) }
+    }.getOrDefault(emptyList())
     private val dir = context.filesDir
     private var rows: MutableList<Row> = load()
 
@@ -282,6 +312,31 @@ class Heard private constructor(context: Context) {
     private var heardFor = 0.0
     private var lastAt = 0L
     private var logged = false
+    /** The last reading of the song in hand, for telling a skip from a song heard out. */
+    private var held: lyrics.clock.Reading? = null
+
+    /** Left for another song: heard for some seconds and no more, and not near its end. */
+    private fun left() {
+        val r = held ?: return
+        held = null
+        if (heardFor < 5 || heardFor >= SKIP_BEFORE || r.meta.length <= 60 || r.pos >= r.meta.length - 10) return
+        val now = System.currentTimeMillis()
+        skips = (skips + Skip(r.meta.title, r.meta.artist, now)).takeLast(KEEP)
+        val out = org.json.JSONArray()
+        for (s in skips) out.put(org.json.JSONObject().put("title", s.title).put("artist", s.artist).put("at", s.at))
+        Thread { runCatching { skipFile.writeWhole(out.toString()) } }.start()
+        val last = rows.lastOrNull()
+        if (logged && last != null && last.title == r.meta.title && last.artist == r.meta.artist) { rows[rows.size - 1] = last.copy(skip = true); save() }
+        version++
+    }
+
+    @Synchronized fun skips(): List<Skip> = skips
+    /** Every row, oldest first. */
+    @Synchronized fun log(): List<Row> = rows.toList()
+    /** Songs left early at least [times] times, as [key] gives them: the desktop's `skipped`. */
+    @Synchronized
+    fun skipped(times: Int = 2, key: (String, String) -> String): Set<String> =
+        skips.groupingBy { key(it.title, it.artist) }.eachCount().filterValues { it >= times }.keys
 
     private fun load(): MutableList<Row> = runCatching {
         kotlinx.serialization.json.Json.parseToJsonElement(file.readText()).let { it as kotlinx.serialization.json.JsonArray }
@@ -289,7 +344,7 @@ class Heard private constructor(context: Context) {
                 val o = e as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
                 fun s(n: String) = (o[n] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
                 Row(s("title"), s("artist"), s("album"), s("who"), s("at").toLongOrNull() ?: 0L, s("tid"), s("art"),
-                    s("length").toDoubleOrNull() ?: 0.0)
+                    s("length").toDoubleOrNull() ?: 0.0, s("skip") == "1")
             }.toMutableList()
     }.getOrDefault(mutableListOf())
 
@@ -297,10 +352,10 @@ class Heard private constructor(context: Context) {
         val out = kotlinx.serialization.json.JsonArray(rows.takeLast(KEEP).map { r ->
             kotlinx.serialization.json.JsonObject(mapOf(
                 "title" to r.title, "artist" to r.artist, "album" to r.album, "who" to r.who, "at" to r.at.toString(),
-                "tid" to r.tid, "art" to r.art, "length" to r.length.toString(),
+                "tid" to r.tid, "art" to r.art, "length" to r.length.toString(), "skip" to if (r.skip) "1" else "",
             ).mapValues { kotlinx.serialization.json.JsonPrimitive(it.value) })
         })
-        Thread { runCatching { file.writeText(out.toString()) } }.start()
+        Thread { runCatching { file.writeWhole(out.toString()) } }.start()
     }
 
     /** Fed every reading of the followed player. */
@@ -309,9 +364,10 @@ class Heard private constructor(context: Context) {
         if (r == null || r.meta.title.isBlank()) { lastAt = 0L; return }
         val k = "${r.meta.title}\u0001${r.meta.artist}"
         val now = System.currentTimeMillis()
-        if (k != key) { key = k; heardFor = 0.0; lastAt = 0L; logged = false }
+        if (k != key) { left(); key = k; heardFor = 0.0; lastAt = 0L; logged = false }
+        held = r
         val playing = r.status == "Playing"
-        if (playing && lastAt > 0) heardFor += ((now - lastAt) / 1000.0).coerceAtMost(1.0)
+        if (playing && lastAt > 0) heardFor += ((now - lastAt) / 1000.0).coerceAtMost(2.5)
         lastAt = if (playing) now else 0L
         if (logged || heardFor < AFTER) return
         logged = true
@@ -435,6 +491,8 @@ class Heard private constructor(context: Context) {
 
     companion object {
         const val AFTER = 20.0
+        /** Heard for less than this and left: a skip. */
+        const val SKIP_BEFORE = 30.0
         const val KEEP = 3000
         @Volatile private var one: Heard? = null
         fun get(context: Context): Heard = one ?: synchronized(this) { one ?: Heard(context.applicationContext).also { one = it } }
@@ -502,7 +560,9 @@ object Recs {
      * Up to twelve picks for [mode] ("history", "song", "fresh"), each saying
      * why. Blocking, on the network: call off the main thread.
      */
-    fun forMode(mode: String, heard: Heard, fallbackArtists: List<String>, nowTitle: String, nowArtist: String): Pair<List<Pick>, String> {
+    fun forMode(mode: String, heard: Heard, fallbackArtists: List<String>, nowTitle: String, nowArtist: String,
+                dropSkips: Boolean = false, plain: ((String, String) -> Boolean)? = null): Pair<List<Pick>, String> {
+        val skips = if (dropSkips) heard.skipped { t, a -> (t + "|" + lead(a)).lowercase() } else emptySet()
         val out = mutableListOf<Pick>()
         val seen = HashSet<String>()
         val heardSongs = heard.recent(Heard.KEEP).map { (it.title + "|" + lead(it.artist)).lowercase() }.toSet()
@@ -510,7 +570,7 @@ object Recs {
         val playing = (nowTitle + "|" + lead(nowArtist)).lowercase()
         fun add(t: SpTrack, why: String) {
             val k = (t.title + "|" + lead(t.artist)).lowercase()
-            if (k == playing || !seen.add(k)) return
+            if (k == playing || k in skips || !seen.add(k)) return
             out.add(Pick(t, why))
         }
         val look = 30
@@ -559,6 +619,8 @@ object Recs {
                 }
             }
         }
+        // Songs known to have no word-by-word lyrics after the others.
+        if (plain != null) out.sortBy { if (plain(it.track.title, it.track.artist)) 1 else 0 }
         return out.take(12) to note
     }
 }

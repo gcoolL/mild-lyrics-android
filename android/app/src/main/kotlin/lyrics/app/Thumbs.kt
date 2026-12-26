@@ -43,6 +43,9 @@ object Thumbs {
         missing.remove(key); return false
     }
 
+    /** Whatever would not load is tried again now. */
+    fun retry() = missing.clear()
+
     fun trim(level: Int) {
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) cache.evictAll()
         else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) cache.trimToSize(cache.maxSize() / 2)

@@ -272,8 +272,8 @@ class LyricGame(lines: List<Row>, mode: String, seed: Long = System.nanoTime()) 
 
     fun summary(): String {
         val n = total()
-        if (n == 0) return "$mode: no line here to play"
-        return "$mode: $right/$n words, $slips slip${if (slips != 1) "s" else ""} · $score points"
+        if (n == 0) return "No line here to play"
+        return "$right/$n words, $slips slip${if (slips != 1) "s" else ""} · $score points"
     }
 }
 

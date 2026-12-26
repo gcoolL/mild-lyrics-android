@@ -7,7 +7,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -58,6 +60,11 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
     val words = query.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
     fun hit(vararg f: String) = words.isNotEmpty() && words.all { w -> f.any { it.lowercase().contains(w) } }
 
+    // A pasted or shared link is opened, never searched for as words.
+    val link = remember(query) { lyrics.sources.findLink(query) }
+    val isLink = link != null || lyrics.sources.isLink(query)
+    LaunchedEffect(Pasted.shared) { Pasted.shared?.let { q = it; tab = TABS[0]; Pasted.shared = null } }
+
     // Best match first: the title itself, then a title that starts so, then
     // the words in the title, then by the artist, then anywhere.
     val songs = remember(query, tracks.size) {
@@ -80,16 +87,16 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
     var sung by remember { mutableStateOf<List<Pair<Track, String>>>(emptyList()) }
     LaunchedEffect(query) {
         sung = emptyList()
-        if (query.length < 3) return@LaunchedEffect
+        if (query.length < 3 || isLink) return@LaunchedEffect
         delay(300)
         sung = withContext(Dispatchers.IO) { runCatching { index.search(tracks, query) }.getOrDefault(emptyList()) }
     }
     var online by remember { mutableStateOf<List<Track>>(emptyList()) }
     val ctxS = androidx.compose.ui.platform.LocalContext.current
-    val keepHere = Offline.on(remember { lyrics.viewer.Settings(ctxS) }.offline)
+    val keepHere = Offline.now
     LaunchedEffect(query, keepHere) {
         online = emptyList()
-        if (query.length < 2 || keepHere) return@LaunchedEffect
+        if (query.length < 2 || keepHere || isLink) return@LaunchedEffect
         delay(350)
         online = withContext(Dispatchers.IO) { runCatching { queue.searchOnline(query).take(20) }.getOrDefault(emptyList()) }
     }
@@ -98,7 +105,7 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
     var found by remember { mutableStateOf<Catalogue.Found?>(null) }
     LaunchedEffect(query, keepHere) {
         found = null
-        if (query.length < 2 || keepHere) return@LaunchedEffect
+        if (query.length < 2 || keepHere || isLink) return@LaunchedEffect
         delay(350)
         found = withContext(Dispatchers.IO) { Catalogue.search(query) }
     }
@@ -113,29 +120,51 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
 
     Column(Modifier.fillMaxSize()) {
         PageTitle("Search")
+        // On its side the filters stand beside the field: with the keyboard up
+        // there is height for the one row and a result or two, not for three.
+        val side = sideways()
+        val chips = androidx.compose.foundation.lazy.rememberLazyListState()
+        val filters: @Composable (Modifier) -> Unit = { m ->
+            androidx.compose.foundation.lazy.LazyRow(if (side) m.endFade({ chips.canScrollForward }) else m, state = chips,
+                    contentPadding = PaddingValues(horizontal = if (side) 0.dp else 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(TABS) { t ->
+                    val on = t == tab
+                    Box(Modifier.heightIn(min = 34.dp).clip(RoundedCornerShape(9.dp)).background(if (on) Mild.t else Mild.t(0.10f))
+                        .clickable { tab = t }.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                        Text(t, color = if (on) Mild.on else Mild.t(0.75f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+        Row(Modifier.padding(start = 20.dp, end = 20.dp, top = if (side) 0.dp else 14.dp).fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         // The field: 52 high, a faint fill, the magnifier and a round clear button.
-        Row(Modifier.padding(start = 20.dp, end = 20.dp, top = 14.dp).fillMaxWidth().height(52.dp)
+        val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+        Row(Modifier.weight(1f).height(if (side) 44.dp else 52.dp).tvRing(source)
             .clip(RoundedCornerShape(12.dp)).background(Mild.t(0.08f)).border(1.dp, Mild.t(0.14f), RoundedCornerShape(12.dp)),
             verticalAlignment = Alignment.CenterVertically) {
             Glyph(Icons.search, 20.dp, Mild.t(0.62f), Modifier.padding(start = 16.dp, end = 12.dp))
             Box(Modifier.weight(1f)) {
                 if (q.isEmpty()) Text("Songs, artists, albums or a line you remember", color = Mild.t(0.45f),
                                       fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                BasicTextField(q, { q = it }, singleLine = true, cursorBrush = SolidColor(Mild.PINK),
+                BasicTextField(q, { q = it }, singleLine = true, interactionSource = source, cursorBrush = SolidColor(Mild.PINK),
                     textStyle = TextStyle(color = Mild.t, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                                           fontFamily = lyrics.viewer.displayFamily()),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { keep(if (tab == "Lyrics") "Lyrics" else "Search") }),
-                    modifier = Modifier.fillMaxWidth())
+                    modifier = Modifier.fillMaxWidth().tvField())
             }
             if (q.isNotEmpty()) RoundIcon(Icons.closeBold, "Clear", size = 28.dp, glyph = 12.dp, bg = Mild.t(0.10f)) { q = "" }
             // Name the music playing around the phone, and follow its words.
             else RoundIcon(Icons.micPlain, "What's playing around you?", size = 36.dp, glyph = 20.dp) { Recognise.wanted++ }
             Spacer(Modifier.width(12.dp))
         }
+        if (side && query.isNotEmpty() && !isLink) filters(Modifier.weight(1f))
+        }
 
         if (query.isEmpty()) {
-            Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 20.dp)) {
+            Column(Modifier.then(if (side) Modifier.verticalScroll(rememberScrollState()).padding(bottom = bottom) else Modifier)
+                .padding(start = 20.dp, end = 20.dp, top = if (side) 14.dp else 20.dp)) {
                 Row(Modifier.fillMaxWidth().padding(bottom = 18.dp).clip(RoundedCornerShape(12.dp)).background(Mild.t(0.06f))
                     .clickable { Recognise.wanted++ }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(40.dp).clip(RoundedCornerShape(20.dp)).background(Mild.PINK), contentAlignment = Alignment.Center) {
@@ -180,20 +209,14 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
             }
             return@Column
         }
+        if (isLink) {
+            LinkResult(link, keepHere, queue, kinds, nav, { recentStore.add(it, "Link"); recents = recentStore.all() }, bottom)
+            return@Column
+        }
 
         // One scrolling row, not a block of buttons: seven filters wrapped
         // to three lines pushed the results half a screen down.
-        val chips = androidx.compose.foundation.lazy.rememberLazyListState()
-        androidx.compose.foundation.lazy.LazyRow(Modifier.padding(top = 16.dp), state = chips,
-                contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(TABS) { t ->
-                val on = t == tab
-                Box(Modifier.heightIn(min = 34.dp).clip(RoundedCornerShape(9.dp)).background(if (on) Mild.t else Mild.t(0.10f))
-                    .clickable { tab = t }.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                    Text(t, color = if (on) Mild.on else Mild.t(0.75f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
+        if (!side) filters(Modifier.padding(top = 16.dp))
         LaunchedEffect(tab) { chips.animateScrollToItem(maxOf(0, TABS.indexOf(tab) - 1)) }
 
         // The results start at the top. Answers land one source at a time,
@@ -207,9 +230,16 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
         LaunchedEffect(songs.size, online.size, found, sung.size, albums.size, artists.size) {
             if (!touched) list.scrollToItem(0)
         }
-        val lyricHits = sung
+        // The phone's own lyrics, then songs found online by that line.
+        val webLines = remember(found, sung) {
+            val have = sung.map { lyrics.player.Autoplay.songKey(it.first.title, it.first.artist) }.toSet()
+            found?.lines.orEmpty().filter { lyrics.player.Autoplay.songKey(it.title, it.artist) !in have }
+                .map { l -> Triple(queue.trackFor(Queue.Named(l.title, l.artist, l.album, l.length, l.art)), l.line, l.sure) }.distinctBy { it.first.id }
+        }
+        val lyricHits = if (tab == "Top results") sung.take(3) + webLines.filter { it.third }.take(3).map { it.first to it.second }
+                        else sung + webLines.map { it.first to it.second }
         val songRows = when (tab) { "Local" -> songs; "YouTube" -> online; "Songs" -> songs + online; else -> emptyList() }
-        FadingColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(top = 16.dp, bottom = bottom), st = list) {
+        FadingColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), contentPadding = PaddingValues(top = if (side) 10.dp else 16.dp, bottom = bottom), st = list) {
             when (tab) {
                 "Top results" -> {
                     items(artists.take(1), key = { "a" + it.first }) { (name, ts) ->
@@ -228,7 +258,7 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
                     items(songs.take(4), key = { "s" + it.id }) { t ->
                         SongRow(queue, t, kinds, likes, onPlay = { keep("Song"); queue.play(t) }, sub = "${t.artist} · ${t.album}", nav = nav)
                     }
-                    items(lyricHits.take(3), key = { "l" + it.first.id }) { (t, line) ->
+                    items(lyricHits.distinctBy { it.first.id }, key = { "l" + it.first.id }) { (t, line) ->
                         LyricHit(queue, t, line, query) { keep("Lyrics"); onLyricHit(t) }
                     }
                     // Online alongside the phone's own, not only when it has none; a
@@ -247,29 +277,29 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
                     }
                 }
                 "Artists" -> {
-                    items(artists, key = { "a" + it.first }) { (name, ts) ->
+                    rows(artists, side, key = { _, it -> "a" + it.first }) { _, (name, ts) ->
                         PlaceRow(name, "Artist · On this phone", ts.first(), queue, round = true) { keep("Artist"); nav.open(LibPage.Artist(name)) }
                     }
-                    items(webArtists, key = { "wa" + it.id }) { a ->
+                    rows(webArtists, side, key = { _, it -> "wa" + it.id }) { _, a ->
                         PlaceRow(a.name, fans(a.fans), null, queue, round = true, artUrl = a.art) {
                             keep("Artist"); nav.open(LibPage.OnlineArtist(a.id, a.name))
                         }
                     }
                 }
                 "Albums" -> {
-                    items(albums, key = { "al" + it.id }) { a ->
+                    rows(albums, side, key = { _, it -> "al" + it.id }) { _, a ->
                         PlaceRow(a.title, "Album · ${a.artist} · On this phone", a.tracks.first(), queue) { keep("Album"); nav.open(LibPage.Album(a.id)) }
                     }
-                    items(webAlbums, key = { "wal" + it.id }) { a ->
+                    rows(webAlbums, side, key = { _, it -> "wal" + it.id }) { _, a ->
                         PlaceRow(a.title, listOf(if (a.type == "single" || a.type == "ep") a.type.replaceFirstChar { it.uppercase() } else "Album",
                                                  a.artist, a.year).filter { it.isNotEmpty() }.joinToString(" · "),
                                  null, queue, artUrl = a.art) { keep("Album"); nav.open(LibPage.OnlineAlbum(a.id, a.title)) }
                     }
                 }
-                "Lyrics" -> items(lyricHits, key = { "l" + it.first.id }) { (t, line) ->
+                "Lyrics" -> items(lyricHits.distinctBy { it.first.id }, key = { "l" + it.first.id }) { (t, line) ->
                     LyricHit(queue, t, line, query) { keep("Lyrics"); onLyricHit(t) }
                 }
-                else -> items(songRows, key = { (if (it.id < 0) "o" else "s") + it.id }) { t ->
+                else -> rows(songRows, side, key = { _, it -> (if (it.id < 0) "o" else "s") + it.id }) { _, t ->
                     if (t.id < 0) SongRow(queue, t, null, null, onPlay = { keep("Song"); queue.playStreamed(t) }, tag = "YouTube",
                                 sub = if (t.album.isNotBlank()) "${t.artist} · ${t.album}" else t.artist,
                                           streamRadio = { queue.startStreamRadio(seed = t) })
@@ -283,7 +313,7 @@ fun SearchTab(queue: Queue, kinds: Kinds, likes: Likes, nav: Nav, onLyricHit: (T
             }
             if (empty) item {
                 Text(when (tab) {
-                    "Lyrics" -> if (query.length < 3) "Type a few more letters of the line." else "No saved lyric has that line."
+                    "Lyrics" -> if (query.length < 3) "Type a few more letters of the line." else "No song found with that line."
                     "Local" -> "Nothing on this phone for “$query”."
                     else -> "Nothing found for “$query”"
                 }, color = Mild.t(0.62f), fontSize = 17.sp, fontWeight = FontWeight.Bold,

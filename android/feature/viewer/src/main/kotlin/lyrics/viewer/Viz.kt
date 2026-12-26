@@ -30,6 +30,9 @@ class Beat {
     private var segs = ArrayList<DoubleArray>()       // [start, loudness dB]
     private var segStarts = ArrayList<Double>()
     private var pitch = ArrayList<FloatArray>()
+    /** Each row's amplitude, and the area under them up to it: the NCS sphere's curve (`ncs_viz.Curve`). */
+    private var amps = ArrayList<Double>()
+    private var heard = ArrayList<Double>()
     private var lo = 0.0; private var hi = 0.0
     private var plo = 0.0; private var phi = 0.0
     /** Heard as it plays, not a whole song. */
@@ -39,7 +42,7 @@ class Beat {
 
     @Synchronized fun clear(newKey: String = "") {
         tempo = 0.0; beats = ArrayList(); starts = ArrayList(); sections = ArrayList()
-        segs = ArrayList(); segStarts = ArrayList(); pitch = ArrayList()
+        segs = ArrayList(); segStarts = ArrayList(); pitch = ArrayList(); amps = ArrayList(); heard = ArrayList()
         lo = 0.0; hi = 0.0; plo = 0.0; phi = 0.0; live = false; key = newKey
     }
 
@@ -56,18 +59,20 @@ class Beat {
             val cut = bisectLeft(segStarts, t0)
             segs.subList(cut, segs.size).clear(); segStarts.subList(cut, segStarts.size).clear()
             pitch.subList(cut, pitch.size).clear()
+            amps.subList(cut, amps.size).clear(); heard.subList(cut, heard.size).clear()
             val bc = bisectLeft(starts, t0)
             beats.subList(bc, beats.size).clear(); starts.subList(bc, starts.size).clear()
         }
         for (r in rows) {
             if (segStarts.isNotEmpty() && r.t <= segStarts.last()) continue
-            segs.add(doubleArrayOf(r.t, r.loud)); segStarts.add(r.t); pitch.add(r.chroma)
+            segs.add(doubleArrayOf(r.t, r.loud)); segStarts.add(r.t); pitch.add(r.chroma); curve(r.t, r.loud)
             if (r.beat > 0) { beats.add(doubleArrayOf(r.t, r.beat)); starts.add(r.t) }
         }
         // Kept to the last few minutes: a live tap runs as long as the song.
         if (segs.size > 6000) {
             val drop = segs.size - 4000
             segs.subList(0, drop).clear(); segStarts.subList(0, drop).clear(); pitch.subList(0, drop).clear()
+            amps.subList(0, drop).clear(); heard.subList(0, drop).clear()       // the areas stay as they were
         }
         if (newTempo > 0) tempo = newTempo
         val louds = segs.takeLast(1300).map { it[1] }.filter { it > -90.0 }.sorted()
@@ -83,7 +88,7 @@ class Beat {
     @Synchronized fun load(a: SongAnalysis, forKey: String) {
         clear(forKey)
         tempo = a.tempo
-        segs = ArrayList(a.segs); segStarts = ArrayList(a.segs.map { it[0] })
+        for (s in a.segs) { segs.add(s); segStarts.add(s[0]); curve(s[0], s[1]) }
         pitch = ArrayList(a.pitch)
         sections = ArrayList(a.sections)
         val louds = segs.map { it[1] }
@@ -146,6 +151,31 @@ class Beat {
         if (t >= 1.0) return 0.0
         return (Math.pow(1.0 - t, 2.2) * strength).coerceIn(0.0, 1.0)
     }
+
+    /** The next row of the amplitude curve; called with its start already in [segStarts]. */
+    private fun curve(t: Double, db: Double) {
+        val y = Math.pow(10.0, (if (db.isNaN()) -60.0 else db) / 20.0).coerceIn(0.0, 1.0)
+        val n = amps.size
+        heard.add(if (n == 0) 0.0 else heard[n - 1] + 0.5 * (t - segStarts[n - 1]) * (y + amps[n - 1]))
+        amps.add(y)
+    }
+
+    /** The area under the amplitude curve from its start to [pos]. */
+    private fun area(pos: Double): Double {
+        if (amps.isEmpty()) return 0.0
+        val i = bisectRight(segStarts, pos) - 1
+        if (i < 0) return heard[0] + amps[0] * (pos - segStarts[0])
+        val along = pos - segStarts[i]
+        if (i >= amps.size - 1) return heard[i] + amps[i] * along
+        val mid = amps[i] + (amps[i + 1] - amps[i]) * along / max(1e-9, segStarts[i + 1] - segStarts[i])
+        return heard[i] + 0.5 * along * (amps[i] + mid)
+    }
+
+    /** How loud it is about [pos], 0..1: the curve's mean over 0.15 s. */
+    @Synchronized fun swell(pos: Double): Double = (area(pos + 0.075) - area(pos - 0.075)) / 0.15
+
+    /** How far the NCS noise has drifted by [pos]: half the time, and the loudness heard so far. */
+    @Synchronized fun drift(pos: Double): Double = (0.5 * pos + area(pos)) * NCS_DRIFT
 
     @Synchronized fun section(pos: Double): Int =
         if (sections.isEmpty()) 0 else max(0, bisectRight(sections, pos) - 1)

@@ -78,6 +78,17 @@ fun autoSung(palette: List<Color>): Color {
         hsv[0], minOf(90f / 255f, hsv[1] * 0.45f), 1f)))
 }
 
+/**
+ * The colour a sung line takes: white, or lifted from the cover ([sung], the
+ * `sung_color` setting); a duet's second voice ([opposite]) the cover's next
+ * hue unless [duet] (`duet_color`) is off. The lyrics page's and the strip's.
+ */
+fun sungOf(palette: List<Color>, sung: String, duet: String, opposite: Boolean): Color = when {
+    opposite && duet != "off" -> autoSung(listOf(palette.getOrNull(1) ?: palette.firstOrNull() ?: FALLBACK_PALETTE[1]))
+    sung == "album tint" || sung == "auto" -> autoSung(palette)
+    else -> Color.White
+}
+
 internal fun Color.toArgb(): Int = AColor.argb(
     (alpha * 255).toInt(), (red * 255).toInt(),
     (green * 255).toInt(), (blue * 255).toInt())

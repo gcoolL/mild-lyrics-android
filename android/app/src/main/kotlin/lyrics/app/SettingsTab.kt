@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import lyrics.viewer.Settings
 import lyrics.viewer.Knob
@@ -52,6 +53,41 @@ fun sourceOrder(set: Settings): List<String> {
     for ((id, after) in listOf("kuwo" to "qq", "lrcred" to "kuwo"))
         if (id !in named && after in named) named = named.toMutableList().apply { add(indexOf(after) + 1, id) }
     return (if ("spicy" !in named) listOf("spicy") + named else named) + SOURCE_NAMES.keys.filter { it !in named && it != "spicy" }
+}
+
+/** The Syncs order, the reader's or else the sources' own (the desktop's `sync_entries`): every entry once. */
+fun syncList(set: Settings): List<String> {
+    val all = lyrics.sources.syncEntries(sourceOrder(set))
+    val custom = set.syncOrder.split(",").map { it.trim().replace("lrcmodel@", "lrcred@") }.filter { it in all }.distinct()
+    return if (custom.isEmpty()) all else custom + all.filter { it !in custom }
+}
+
+/** The Syncs switched off (the desktop's `sync_off`), every entry a real one. */
+fun syncOffSet(set: Settings): Set<String> {
+    val all = lyrics.sources.syncEntries(sourceOrder(set)).toSet()
+    return set.syncOff.split(",").map { it.trim().replace("lrcmodel@", "lrcred@") }.filter { it in all }.toSet()
+}
+
+/** Simple or extended: as picked, else extended for whoever already shaped the Syncs. */
+fun sourceListOf(set: Settings): String = set.sourceList.takeIf { it == "simple" || it == "extended" }
+    ?: if (syncOffSet(set).isNotEmpty() || set.syncOrder.isNotBlank() && syncList(set) != lyrics.sources.syncEntries(sourceOrder(set)))
+        "extended" else "simple"
+
+/**
+ * Tell the chain which syncs are refused and their order (`apply_syncs`); the
+ * simple list keeps the Syncs as they are but does not apply them. Entries that
+ * start switched off are, once: the first time this phone meets them.
+ */
+fun applySyncs(set: Settings) {
+    val all = lyrics.sources.syncEntries(sourceOrder(set))
+    val known = set.syncKnown.split(",").map { it.trim() }.toSet()
+    val fresh = lyrics.sources.SYNC_START_OFF.filter { it in all && it !in known }
+    if (set.sourceList.isEmpty()) set.sourceList = sourceListOf(set)
+    if (fresh.isNotEmpty()) set.syncOff = (syncOffSet(set) + fresh).sorted().joinToString(",")
+    if (all.any { it !in known }) set.syncKnown = (known.filter { it.isNotEmpty() } + all).distinct().joinToString(",")
+    val simple = sourceListOf(set) == "simple"
+    lyrics.sources.setSyncs(if (simple) emptySet() else syncOffSet(set),
+                            if (simple || set.syncOrder.isBlank()) emptyList() else syncList(set))
 }
 
 /**
@@ -132,6 +168,7 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
     }
     var query by rememberSaveable { mutableStateOf("") }
     val q = query.trim().lowercase()
+    val tvBox = remember { tvDevice(ctx) }
 
     @Composable
     fun Section(title: String, summary: String, words: List<String>, body: @Composable ColumnScope.() -> Unit) {
@@ -166,9 +203,10 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
         }
     }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = bottom)) {
-        PageTitle("Settings")
-        Column(Modifier.padding(horizontal = 16.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = bottom), horizontalAlignment = Alignment.CenterHorizontally) {
+        PageTitle("Settings", Modifier.align(Alignment.Start))
+        // On a TV no wider than is read at once.
+        Column((if (isTv()) Modifier.widthIn(max = 780.dp) else Modifier).padding(horizontal = 16.dp)) {
             Field(query, { query = it }, placeholder = "Search settings",
                   end = if (query.isNotEmpty()) { { RoundIcon(Icons.close, "Clear search", size = 30.dp, glyph = 15.dp) { query = "" } } } else null)
 
@@ -204,20 +242,24 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
                 }
             }
 
-            Section("Look", "Theme, cover colours", listOf("Theme", "Cover colours", "Wallpaper colours", "Dark", "Light")) {
-                Line("Theme", rule = true) {
+            Section("Look", "Theme, cover colours", listOf("Theme", "Cover colours", "Wallpaper colours", "Dark", "Light") + if (tvBox) emptyList() else listOf("TV mode", "Android TV", "remote")) {
+                Line("Theme", rule = true, words = listOf("Dark", "Light")) {
                     Seg(listOf("dark" to "Dark", "light" to "Light", "system" to "System"), set.theme, fontSize = 14.5.sp) { set.theme = it; changed() }
                 }
                 Line("Cover colours", rule = true) {
                     MildSwitch(set.bg != "solid", "Cover colours") { set.coverColours(it); changed() }
                 }
-                Line("Wallpaper colours for menus") {
+                Line("Wallpaper colours for menus", rule = !tvBox) {
                     MildSwitch(set.dynamicColor, "Wallpaper colours") { set.dynamicColor = it; changed() }
+                }
+                // A TV is in it without being asked.
+                if (!tvBox) Line("TV mode", words = listOf("Android TV", "remote")) {
+                    MildSwitch(set.tvMode, "TV mode") { set.tvMode = it; changed() }
                 }
             }
 
             Section("Playback", "Players, autoplay, music folder, offset",
-                    listOf("Play songs in", "Any media player", "Autoplay", "Music folder", "Keep screen on", "Output offset", "delay")) {
+                    listOf("Play songs in", "Any media player", "Autoplay", "Music folder", "Tidy local music", "Keep screen on", "Output offset", "delay")) {
                 Line("Follow any media player", rule = true) {
                     MildSwitch(set.anyPlayer, "Any media player") { set.anyPlayer = it; changed() }
                 }
@@ -240,6 +282,8 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
                         SmallButton("Choose", onClick = choose)
                     }
                 }
+                Nav("Tidy local music") { nav.open(LibPage.Tidy) }
+                PanelRule()
                 Line("Keep screen on with lyrics", rule = true) {
                     MildSwitch(set.keepAwake, "Keep screen on") { set.keepAwake = it; changed() }
                 }
@@ -258,6 +302,9 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
                 }
             }
 
+            val fx = rememberFx()
+            Section("Sound", fxSaid(fx), SOUND_WORDS) { SoundPanel() }
+
             ConnectHost.current?.let { cn ->
                 @Suppress("UNUSED_EXPRESSION") cn.version
                 Section("Mild Connect", if (cn.paired) cn.session.said().replaceFirstChar { it.uppercase() } else "Play on your computer, steer it from here",
@@ -269,14 +316,16 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
             run {
                 val la = remember { ListenAlong.get(ctx) }
                 @Suppress("UNUSED_EXPRESSION") la.version
-                Section("Listen along", la.said(), listOf("Listen along", "Share what I play", "Invite", "Paste invite", "Stop")) {
+                Section("Listen along", la.said(), listOf("Listen along", "Share what I play", "Invite", "Paste invite", "Stop", "Listeners can add songs")) {
                     Line("Share what I play", if (la.role == "host") la.said() else "", rule = true) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             SmallButton(if (la.role == "host") "Copy invite" else "Start", primary = la.role != "host") {
-                                val inv = la.share()
-                                if (inv.isNotEmpty()) {
-                                    copy(ctx, "Listen along invite", inv)
-                                    Toast.makeText(ctx, "Invite copied — anyone with it can listen along", Toast.LENGTH_SHORT).show()
+                                Sends.withServer {
+                                    val inv = la.share()
+                                    if (inv.isNotEmpty()) {
+                                        copy(ctx, "Listen along invite", inv)
+                                        Toast.makeText(ctx, "Invite copied. Anyone with it can listen", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             }
                             if (la.role == "host") SmallButton("Share") {
@@ -288,18 +337,20 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
                             }
                         }
                     }
-                    Line("Listen along", if (la.role == "hear") la.said() else "", rule = la.role.isNotEmpty()) {
+                    Line("Listen along", if (la.role == "hear") la.said() else "", rule = true) {
                         SmallButton("Paste invite") {
                             val clip = ctx.getSystemService(android.content.ClipboardManager::class.java)
                                 ?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
                             la.join(clip)
                         }
                     }
-                    if (la.role.isNotEmpty()) Line("Stop") { SmallButton("Stop") { la.stop() } }
+                    if (la.role.isNotEmpty()) Line("Stop", rule = true) { SmallButton("Stop") { la.stop() } }
+                    val f = LocalFind.current
+                    lyrics.viewer.guestsKnob(set).takeIf { f.isEmpty() || it.label.lowercase().contains(f) }?.let { KnobRow(set, it) { changed(); la.resend() } }
                 }
             }
 
-            Section("Accounts", "Spotify, Last.fm", listOf("Spotify", "Last.fm", "Scrobble", "Spotify plays too", "Log in")) {
+            Section("Accounts", "Spotify, Last.fm", listOf("Spotify", "Last.fm", "Scrobble", "Spotify plays too", "Other apps in the background", "Most played spelling", "Log in")) {
                 Accounts(set, changed, onSourcesChanged)
             }
 
@@ -311,17 +362,23 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
             for ((title, rows) in knobSections(set)) {
                 val updates = title == "Updates"
                 Section(title, rows.take(3).joinToString(", ") { it.label }.let { if (rows.size > 3) "$it…" else it },
-                        rows.flatMap { listOf(it.label, it.note) } + (if (updates) listOf("Update now") else emptyList())) {
+                        rows.flatMap { listOf(it.label, it.note) } + (if (updates) listOf("Update now", "Mild Lyrics' server", "Privacy") else emptyList())) {
                     val f = LocalFind.current
                     val seen = rows.filter { f.isEmpty() || it.label.lowercase().contains(f) || it.note.lowercase().contains(f) }
                     seen.forEachIndexed { i, k ->
                         KnobRow(set, k) { changed(); if (k.page == lyrics.viewer.Page.SOURCES) onSourcesChanged() }
                         if (i < seen.size - 1 || updates) PanelRule()
                     }
-                    if (updates) Line("Update now", value = Updater.said()) {
+                    if (updates) Line("Update now", value = Updater.said(), rule = true) {
                         val busy = Updater.state.let { it is Updater.State.Checking || it is Updater.State.Downloading || it is Updater.State.Installing }
                         SmallButton("Update", primary = true, enabled = !busy) { Updater.updateNow(ctx, set) }
                     }
+                    if (updates) Line("Mild Lyrics' server", rule = true) {
+                        MildSwitch(Sends.server, "Mild Lyrics' server") { on ->
+                            if (on) Sends.withServer {} else Sends.allowServer(ctx, false)
+                        }
+                    }
+                    if (updates) Line("Privacy") { SmallButton("Open") { openPrivacy(ctx) } }
                 }
             }
 
@@ -348,14 +405,14 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
             Section("Backup", "Save, restore, copy as text", listOf("Settings file", "Save", "Restore", "As text", "Copy", "Paste", "Backup", "Everything", "zip")) {
                 Line("Settings file", "Works with Mild Lyrics on PC", rule = true) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SmallButton("Save", primary = true) { export.launch("mild-lyrics-settings.json") }
-                        SmallButton("Restore") { restoreFile.launch(arrayOf("application/json", "*/*")) }
+                        SmallButton("Save", primary = true) { export.pick(ctx, "mild-lyrics-settings.json") }
+                        SmallButton("Restore") { restoreFile.pick(ctx, arrayOf("application/json", "*/*")) }
                     }
                 }
                 Line("Everything", "Settings, likes, history, playlists", rule = true) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SmallButton("Save", primary = true) { exportAll.launch("mild-lyrics-backup.zip") }
-                        SmallButton("Restore") { restoreAll.launch(arrayOf("application/zip", "*/*")) }
+                        SmallButton("Save", primary = true) { exportAll.pick(ctx, "mild-lyrics-backup.zip") }
+                        SmallButton("Restore") { restoreAll.pick(ctx, arrayOf("application/zip", "*/*")) }
                     }
                 }
                 Line("Look as text") {
@@ -382,15 +439,15 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
             }
 
             val version = remember { runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "" }
-            Section("About", "Mild Lyrics $version", listOf("Mild Lyrics", "Licence", "Third-party notices", "Licences", "Per-output offsets", "version", "Debug report", "Copy")) {
+            Section("About", "Mild Lyrics $version", listOf("Mild Lyrics", "Licence", "Third-party notices", "Licences", "Per-output offsets", "version", "Debug report", "Copy", "Privacy")) {
                 Line("Debug report", "", rule = true) {
                     SmallButton("Copy") {
                         val text = Debug.report?.invoke() ?: "Mild Lyrics $version: nothing loaded yet\n\n" + Debug.ownLog()
                         copy(ctx, "Mild Lyrics report", text)
                     }
                 }
-                Line("Mild Lyrics $version", "Lyrics from the sources you allow. Nothing about what you play leaves the phone " +
-                     "except the searches those sources need.", rule = true) {}
+                Line("Mild Lyrics $version", "Lyrics from the sources you allow. The privacy page says what else is sent, " +
+                     "and to whom.", rule = true) { SmallButton("Privacy…") { openPrivacy(ctx) } }
                 val devices = offsets.devices().filterValues { it != 0f }
                 if (devices.isNotEmpty())
                     Line("Per-output offsets", devices.entries.joinToString("\n") { "${it.key.substringAfter(':')}: ${signed(it.value)}" }, rule = true) {}
@@ -403,19 +460,15 @@ fun SettingsTab(set: Settings, nav: Nav, queue: Queue, offsets: Offsets, kinds: 
                     words = listOf("Licences", "Outfit", "NewPipe", "Kuromoji", "AMLL", "Spicy Lyrics")) { reading = "THIRD_PARTY_NOTICES.md" }
                 if (reading.isNotEmpty()) {
                     val text = remember(reading) {
-                        runCatching { ctx.assets.open("licences/$reading").bufferedReader().use { it.readText() } }
+                        rendered(reflowed(runCatching { ctx.assets.open("licences/$reading").bufferedReader().use { it.readText() } }
                             .getOrDefault("Missing from this build: see github.com/gcoolL/mild-lyrics-android")
+                            // The title is the dialog's own.
+                            .let { if (reading == "LICENSE") it else it.removePrefix("# Third-party notices").replace(Regex("<(https?://[^>\\s]+)>"), "$1") }))
                     }
-                    androidx.compose.material3.AlertDialog(onDismissRequest = { reading = "" },
-                        title = { Text(if (reading == "LICENSE") "Licence" else "Third-party notices") },
-                        text = {
-                            androidx.compose.foundation.text.selection.SelectionContainer {
-                                Text(text, fontSize = 12.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                     modifier = Modifier.heightIn(max = 460.dp)
-                                         .verticalScroll(androidx.compose.foundation.rememberScrollState()))
-                            }
-                        },
-                        confirmButton = { androidx.compose.material3.TextButton({ reading = "" }) { Text("Close") } })
+                    MildDialog(if (reading == "LICENSE") "Licence" else "Third-party notices", "Close", cancel = "",
+                               onConfirm = { reading = "" }, onDismiss = { reading = "" }) {
+                        androidx.compose.foundation.text.selection.SelectionContainer { Reading(text) }
+                    }
                 }
             }
             if (q.isNotEmpty()) Text("Showing the settings that mention “${query.trim()}”.", color = Mild.t(0.5f), fontSize = 13.sp,
@@ -455,7 +508,7 @@ private val NOTE_SHOWN = setOf("genius_token")
 
 /** Knobs the short list above already covers, or that drew on screens the new shell does not have. */
 private val COVERED = setOf("renderer", "font_scale", "theme", "any_player", "roman", "dynamic_color",
-    "panel", "art_side", "view_mode", "volume_bar", "art_halo", "browse_art", "browse_now")
+    "panel", "art_side", "view_mode", "volume_bar", "browse_art", "browse_now")
 
 private val SECTION_NAMES = mapOf("Behind them" to "Behind the words", "The clock" to "Timing",
     "Who to ask" to "Fetching", "The built-in player" to "Built-in player")
@@ -469,6 +522,25 @@ private fun knobSections(set: Settings): List<Pair<String, List<Knob>>> {
         out.lastOrNull()?.second?.add(k)
     }
     return out.filter { it.second.isNotEmpty() }
+}
+
+/** Recognise by sound: asked about, and given the microphone, before it is on. */
+@Composable
+private fun ListenRow(k: Knob.Toggle, note: String, reset: (@Composable () -> Unit)?, changed: () -> Unit) {
+    val ctx = LocalContext.current
+    val mic = android.Manifest.permission.RECORD_AUDIO
+    fun may() = androidx.core.content.ContextCompat.checkSelfPermission(ctx, mic) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    val ask = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) { k.set(true); changed() } else Pills.say("Recognising needs the microphone")
+    }
+    // On is what listens: a setting restored from elsewhere, or without the microphone, does not.
+    Line(k.label, note, trailing = reset) {
+        MildSwitch(k.get() && Sends.sound && may(), k.label) { on ->
+            if (!on) { k.set(false); changed() }
+            else Sends.withSound { if (may()) { k.set(true); changed() } else ask.launch(mic) }
+        }
+    }
 }
 
 /** One knob, drawn the way the design draws a settings row. */
@@ -485,8 +557,9 @@ private fun KnobRow(set: Settings, k: Knob, changed: () -> Unit) {
     val note = if (k.key in NOTE_SHOWN) k.note.replaceFirstChar { it.uppercase() } else ""
     when (k) {
         is Knob.Heading -> {}
-        is Knob.Toggle -> Line(k.label, note, trailing = reset) { MildSwitch(k.get(), k.label) { k.set(it); changed() } }
-        is Knob.Choice -> Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+        is Knob.Toggle -> if (k.key == "recognise") ListenRow(k, note, reset, changed) else Line(k.label, note, trailing = reset) { MildSwitch(k.get(), k.label) { k.set(it); changed() } }
+        is Knob.Choice -> if (k.key == "font") FontRow(k, note, reset, changed)
+        else Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
             Heads(k.label, note, reset)
             androidx.compose.foundation.layout.FlowRow(Modifier.padding(top = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -516,6 +589,83 @@ private fun KnobRow(set: Settings, k: Knob, changed: () -> Unit) {
             var visible by remember(k.label) { mutableStateOf(!k.secret) }
             Field(typed, { typed = it; k.set(it); changed() }, secret = k.secret && !visible,
                   end = if (k.secret) { { SmallButton(if (visible) "Hide" else "Show") { visible = !visible } } } else null)
+        }
+    }
+}
+
+/**
+ * Typeface: the phone's presets, or any family by name as the desktop's Font
+ * setting takes it ("Poppins", "Outfit:900"): one added to the app, one of the
+ * phone's own, or fetched once from Google Fonts, Fontsource or Fontshare.
+ * Android apps cannot see fonts installed on the phone, so "Add font file…"
+ * adds a .ttf or .otf to the app once, and it is then chosen by its name.
+ */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun FontRow(k: Knob.Choice, note: String, reset: (@Composable () -> Unit)?, changed: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    @Suppress("UNUSED_EXPRESSION") lyrics.viewer.Fonts.arrived.intValue
+    val now = k.get()
+    val named = now !in k.of
+    fun use(name: String) { k.set(name); changed() }
+    val pick = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val family = withContext(Dispatchers.IO) {
+                lyrics.viewer.Fonts.prime(ctx)
+                runCatching {
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            if (out.size() > 64 * 1024 * 1024) return@use null
+                        }
+                        lyrics.viewer.Fonts.add(out.toByteArray())
+                    }
+                }.getOrNull()
+            }
+            if (family != null) { use(family); Toast.makeText(ctx, "font: $family", Toast.LENGTH_SHORT).show() }
+            else Toast.makeText(ctx, lyrics.viewer.Fonts.missing ?: "could not read that font", Toast.LENGTH_LONG).show()
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+        Heads(k.label, note, reset)
+        androidx.compose.foundation.layout.FlowRow(Modifier.padding(top = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (o in k.of + (if (named) listOf(now) else emptyList())) {
+                val on = o == now
+                Box(Modifier.heightIn(min = 30.dp).clip(RoundedCornerShape(8.dp)).background(if (on) Mild.t else Mild.t(0.10f))
+                    .clickable { use(o) }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                    Text(k.shown(o).ifEmpty { "default" }, color = if (on) Mild.on else Mild.t(0.75f),
+                         fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        var typed by remember { mutableStateOf("") }
+        fun go() {
+            val n = typed.trim()
+            if (n.isEmpty()) return
+            lyrics.viewer.Fonts.prime(ctx)
+            use(n)
+            typed = ""
+        }
+        Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            MildField(typed, { typed = it }, "Font name, as Poppins or Outfit:900", Modifier.weight(1f), onDone = ::go)
+            Spacer(Modifier.width(8.dp))
+            SmallButton("Use", enabled = typed.isNotBlank(), onClick = ::go)
+        }
+        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            SmallButton("Add font file…") {
+                pick.pick(ctx, arrayOf("font/*", "application/x-font-ttf", "application/x-font-otf", "application/font-sfnt",
+                                    "application/vnd.ms-opentype", "application/octet-stream"))
+            }
+            val why = if (named) lyrics.viewer.Fonts.missing else null
+            if (why != null) Text(why, color = Mild.t(0.55f), fontSize = 13.sp, modifier = Modifier.padding(start = 10.dp))
         }
     }
 }
@@ -576,18 +726,19 @@ private fun Heads(title: String, sub: String, reset: (@Composable () -> Unit)?, 
 @Composable
 internal fun Field(value: String, onChange: (String) -> Unit, secret: Boolean = false, placeholder: String = "",
                    end: (@Composable () -> Unit)? = null) {
-    Row(Modifier.padding(top = 10.dp).fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp))
+    val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    Row(Modifier.padding(top = 10.dp).fillMaxWidth().heightIn(min = 44.dp).tvRing(source).clip(RoundedCornerShape(10.dp))
         .background(Mild.t(0.06f)).border(1.dp, Mild.t(0.12f), RoundedCornerShape(10.dp)).padding(start = 12.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).padding(vertical = 10.dp)) {
             if (value.isEmpty() && placeholder.isNotEmpty()) Text(placeholder, color = Mild.t(0.4f), fontSize = 15.sp)
-            androidx.compose.foundation.text.BasicTextField(value, onChange, singleLine = true,
+            androidx.compose.foundation.text.BasicTextField(value, onChange, singleLine = true, interactionSource = source,
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(Mild.PINK),
                 textStyle = androidx.compose.ui.text.TextStyle(color = Mild.t, fontSize = 15.sp, fontWeight = FontWeight.Medium,
                                                                fontFamily = lyrics.viewer.displayFamily()),
                 visualTransformation = if (secret) androidx.compose.ui.text.input.PasswordVisualTransformation()
                                        else androidx.compose.ui.text.input.VisualTransformation.None,
-                modifier = Modifier.fillMaxWidth())
+                modifier = Modifier.fillMaxWidth().tvField())
         }
         end?.invoke()
     }
@@ -613,10 +764,14 @@ private fun Accounts(set: Settings, changed: () -> Unit, onSourcesChanged: () ->
     @Suppress("UNUSED_EXPRESSION") fm.version
     Line("Last.fm", fm.said(), rule = true) { SmallButton(fm.button(), primary = !fm.signedIn) { fm.account(ctx) } }
     if (fm.signedIn) {
-        Line("Scrobble", rule = true) { MildSwitch(fm.scrobble, "Scrobble") { fm.scrobble = it } }
-        Line("Spotify plays too", "Off where Spotify is linked to Last.fm itself, so plays are not counted twice", rule = true) {
+        Line("Scrobble", rule = true, words = listOf("Last.fm")) { MildSwitch(fm.scrobble, "Scrobble") { fm.scrobble = it } }
+        Line("Spotify plays too", "Off where Spotify is linked to Last.fm itself, so plays are not counted twice", rule = true, words = listOf("Scrobble")) {
             MildSwitch(fm.spotifyToo, "Spotify plays too") { fm.spotifyToo = it }
         }
+        Line("Other apps in the background", rule = true, words = listOf("Last.fm", "Scrobble", "YouTube", "Closed")) {
+            MildSwitch(fm.others, "Other apps in the background") { fm.others = it }
+        }
+        Line("Most played spelling", rule = true, words = listOf("Last.fm", "Scrobble", "Artist", "Title", "Name")) { MildSwitch(fm.names, "Most played spelling") { fm.names = it } }
     }
 }
 
@@ -689,8 +844,8 @@ private fun Nav(title: String, sub: String = "", badge: String = "", open: Boole
 /** A row with a control at its end. */
 @Composable
 private fun Line(title: String, sub: String = "", rule: Boolean = false, value: String = "",
-                 trailing: (@Composable () -> Unit)? = null, end: @Composable () -> Unit) {
-    if (!shown(title, sub)) return
+                 trailing: (@Composable () -> Unit)? = null, words: List<String> = emptyList(), end: @Composable () -> Unit) {
+    if (!shown(title, sub, words)) return
     Row(Modifier.fillMaxWidth().heightIn(min = if (rule) 56.dp else 62.dp).padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Heads(title, sub, trailing, Modifier.weight(1f).padding(end = 12.dp))
@@ -712,12 +867,69 @@ fun BackTo(label: String, onBack: () -> Unit) {
     }
 }
 
-/** Every source, dragged into the order they are asked in, each with its switch -- opened under the Sources row. */
+/**
+ * Every source, dragged into the order they are asked in, each with its switch
+ * -- opened under the Sources row. Source list Extended puts the desktop's
+ * Syncs rows in their place: each source's word, line and unsynced answers.
+ */
 @Composable
 private fun SourcesList(set: Settings, onChanged: () -> Unit) {
+    var list by remember { mutableStateOf(sourceListOf(set)) }
+    Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 10.dp).clip(RoundedCornerShape(10.dp)).background(Mild.t(0.04f))) {
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 10.dp, top = 10.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("Source list", color = Mild.t, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Seg(listOf("simple" to "Simple", "extended" to "Extended"), list, padX = 8.dp, fontSize = 13.5.sp) {
+                list = it; set.sourceList = it; applySyncs(set); set.sourcesChanged(); onChanged()
+            }
+        }
+        if (list == "extended") SyncsRows(set, onChanged) else SimpleSources(set, onChanged)
+    }
+}
+
+/** Syncs: "Spicy Lyrics · word-by-word" and the rest, each switched and dragged on its own (the desktop's `sync_slot` rows). */
+@Composable
+private fun SyncsRows(set: Settings, onChanged: () -> Unit) {
+    var entries by remember { mutableStateOf(syncList(set)) }
+    var off by remember { mutableStateOf(syncOffSet(set)) }
+    fun changed() { applySyncs(set); set.sourcesChanged(); onChanged() }
+    Reorderable(entries.indices.toList(), rowHeight = 56.dp,
+        dragBg = if (Mild.light) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color(40, 40, 46),
+        onMove = { from, to ->
+            entries = entries.toMutableList().apply { add(to, removeAt(from)) }
+            set.syncOrder = entries.joinToString(",")
+            changed()
+        }) { i, handle ->
+        val e = entries[i]
+        val src = e.substringBefore('@')
+        val label = "${SOURCE_NAMES[src] ?: src} · ${lyrics.sources.SYNC_SAYS[e.substringAfter('@')]}"
+        val on = e !in off && set.sourceOn(src)
+        Row(Modifier.fillMaxWidth().height(56.dp).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(handle.size(40.dp, 56.dp).semantics { contentDescription = "Drag $label" },
+                contentAlignment = Alignment.Center) { Glyph(Icons.grip, 18.dp, Mild.t(0.45f)) }
+            Text(label, color = Mild.t, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                 modifier = Modifier.weight(1f).graphicsLayer { alpha = if (on) 1f else 0.45f })
+            MildSwitch(on, label) { want ->
+                off = if (want) off - e else off + e
+                set.syncOff = off.sorted().joinToString(",")
+                // The Syncs are the only switches: a source is asked while any of its syncs is wanted.
+                set.setSourceOn(src, entries.any { it.substringBefore('@') == src && it !in off })
+                changed()
+            }
+        }
+    }
+    Text("Any word sync beats any line sync, and any line sync an unsynced one; the order decides between syncs " +
+         "timed alike. Your own edits and imported files are always used first.",
+         color = Mild.t(0.55f), fontSize = 13.sp, fontWeight = FontWeight.Medium, lineHeight = 17.sp,
+         modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp))
+}
+
+/** Source list Simple: the sources, in order, each with its switch. */
+@Composable
+private fun SimpleSources(set: Settings, onChanged: () -> Unit) {
     var order by remember { mutableStateOf(sourceOrder(set)) }
     var gen by remember { mutableIntStateOf(0) }
-    Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 10.dp).clip(RoundedCornerShape(10.dp)).background(Mild.t(0.04f))) {
+    run {
         Reorderable(order.indices.toList(), rowHeight = 56.dp,
             dragBg = if (Mild.light) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color(40, 40, 46),
             onMove = { from, to ->
@@ -780,7 +992,9 @@ private fun ConnectRows(cn: ConnectHost) {
             SmallButton("Open") { devices = true }
         }
         Line("Also over the internet", "When your devices are not on the same Wi-Fi, through Mild Lyrics' server (encrypted)", rule = true) {
-            MildSwitch(cn.cloud, "Also over the internet") { cn.setCloud(it) }
+            MildSwitch(cn.cloud && Sends.server, "Also over the internet") { on ->
+                if (on) Sends.withServer { if (!cn.cloud) cn.setCloud(true) } else cn.setCloud(false)
+            }
         }
         Line("This phone's name", cn.name, rule = true) { SmallButton("Rename") { naming = cn.name } }
         Line("Add a device", "Show the code, or scan one to join other devices", rule = true) {
@@ -801,7 +1015,9 @@ private fun ConnectRows(cn: ConnectHost) {
         }, onDismiss = { showCode = false },
             note = "Scan this from Mild Lyrics on another phone (Settings ▸ Mild Connect ▸ Scan). " +
                 "Whoever has it can see and steer what you play, until you forget the key.") {
-            QrCode(code, Modifier.fillMaxWidth().padding(horizontal = 24.dp))
+            // Whole on the screen of a phone on its side too: half a code scans as nothing.
+            QrCode(code, if (sideways()) Modifier.align(Alignment.CenterHorizontally).width(132.dp)
+                         else Modifier.fillMaxWidth().padding(horizontal = 24.dp))
         }
     }
     naming?.let { v ->

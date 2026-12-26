@@ -20,7 +20,7 @@ import java.net.URLEncoder
  * names repeat.
  */
 
-const val UNISON_BASE = "https://unison.boidu.dev"
+const val UNISON_BASE = "https://unison.betterlyrics.org"
 
 /** Unison's site, where its people and songs have pages -- the desktop's `UNISON_SITE`. */
 const val UNISON_SITE = "https://unison.betterlyrics.org"

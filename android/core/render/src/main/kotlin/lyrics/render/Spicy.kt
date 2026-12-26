@@ -175,7 +175,14 @@ class Spicy(private val v: View) : Renderer() {
     }
 
     private data class Lay(val rows: List<List<Stamped>>, val face: Face, val h: Float, val pitch: Float,
-                           val shift: Float, val roman: List<List<Stamped>>, val romanFace: Face?)
+                           val shift: Float, val roman: List<List<Stamped>>, val romanFace: Face?, val reads: Reads? = null
+    ) {
+        /** Where each row of words starts, its readings' room included, and after the last one the end of them all. */
+        val tops = FloatArray(rows.size + 1).also { for (r in rows.indices) it[r + 1] = it[r] + pitch + (reads?.band(r) ?: 0f) }
+
+        /** Where row [r]'s text starts: under its readings, unless they go under it. */
+        fun text(r: Int): Float = tops[r.coerceIn(0, rows.size)] + (reads?.lead(r) ?: 0f)
+    }
 
     private var key: Any? = null
     private val lays = HashMap<Int, Lay>()
@@ -188,6 +195,8 @@ class Spicy(private val v: View) : Renderer() {
     private var lastPos: Double? = null
     private var lastT: Double? = null
     private var blurFrom: Int? = null
+    /** Blurred pictures that may still be drawn this frame (the desktop's `_builds`). */
+    private var builds = 0
     private val pics = HashMap<Pair<Int, Int>, Pair<Bitmap, Int>>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -200,7 +209,7 @@ class Spicy(private val v: View) : Renderer() {
 
     private fun rebase() {
         val k = listOf(System.identityHashCode(v.lines), v.lines.size, v.lyricWidth.toInt(),
-            v.face(false).paint.textSize, v.align, v.synced)
+            v.face(false).paint.textSize, v.align, v.synced, v.periodic, v.rubyFace(false) != null)
         if (k != key) {
             key = k; lays.clear(); frags.clear(); opac.clear(); dotline.clear()
             pics.values.forEach { it.first.recycle() }; pics.clear()
@@ -224,10 +233,11 @@ class Spicy(private val v: View) : Renderer() {
             if (ln.credits.isNotEmpty()) pitch * (1 + creditRows(ln.credits, v.creditFace(), v.lyricWidth).size) * 0.6f else pitch, pitch, shift, emptyList(), null)
         val rows = stampRows(wrapShape(ln.syls, face, width * 0.95f, align), ln.syls)
         val rface = if (ln.roman.isNotEmpty()) v.romanFace(ln.background) else null
-        val rrows = if (rface == null) emptyList() else stampRows(wrapShape(ln.roman, rface, width * 0.95f, align), ln.roman)
-        var h = rows.size * pitch
+        val rrows = if (rface == null) emptyList() else stampRows(wrapShape(ln.roman, rface, width * 0.95f, romanAlign(ln.syls, align)), ln.roman)
+        val reads = readsFor(v, ln, rows, face, px)
+        var h = rows.size * pitch + rows.indices.sumOf { (reads?.band(it) ?: 0f).toDouble() }.toFloat()
         if (rface != null) h += pitch * 0.1f + rrows.size * rface.height() * 1.04f
-        Lay(rows, face, h, pitch, shift, rrows, rface)
+        Lay(rows, face, h, pitch, shift, rrows, rface, reads)
     }
 
     private fun rtl(s: String) = s.any { Character.getDirectionality(it).let { d ->
@@ -355,6 +365,7 @@ class Spicy(private val v: View) : Renderer() {
         rebase()
         clearMarks()
         tookHeight(0f)
+        builds = 2
         val lines = v.lines
         if (lines.isEmpty()) return
         if (!v.synced) { staticPage(c, x0, width, height); return }
@@ -364,8 +375,17 @@ class Spicy(private val v: View) : Renderer() {
         val pos = at
         val em = v.face(false).paint.textSize
         val all = lines.indices.map { lay(it, width) }
-        val states = lines.map { ln -> if (ln.credits.isNotEmpty()) ' ' else state(pos, ln.start, ln.end) }.toMutableList()
         val fr = lines.indices.map { fragsOf(it, all[it]) }
+        // A line is being sung while any of its own words is, whatever its
+        // line times say: an ad-lib whose times did not cover its words was
+        // drawn faint and blurred through the words being sung.
+        val states = lines.mapIndexed { i, ln ->
+            when {
+                ln.credits.isNotEmpty() -> ' '
+                fr[i].any { f -> state(pos, f.s, f.e) == 'A' } -> 'A'
+                else -> state(pos, ln.start, ln.end)
+            }
+        }.toMutableList()
         // Where a line sits says how it is drawn: above the current line is
         // finished, below it untouched -- even one already sung. A line still
         // live by its own clock above the current one, all its words done,
@@ -434,9 +454,8 @@ class Spicy(private val v: View) : Renderer() {
         // The scroll: the screen's own focus line, on Spicy's eased move.
         // Held by the reader, it stays on the line they took the page at, so
         // nothing moves under them; letting go is one glide back.
-        val aim = v.held.takeIf { it in lines.indices }
-            ?: v.focusIdx.takeIf { it in lines.indices }
-            ?: v.focusLine(pos).takeIf { it in lines.indices }
+        val sung = v.focusIdx.takeIf { it in lines.indices } ?: v.focusLine(pos).takeIf { it in lines.indices }
+        val aim = v.held.takeIf { it in lines.indices } ?: sung?.let { troll.aim(v, it) }
         val drastic = lastPos != null && abs(pos - lastPos!!) > DRASTIC
         lastPos = pos
         if (aim != null) {
@@ -455,18 +474,22 @@ class Spicy(private val v: View) : Renderer() {
             if (k >= 1.0) tween = null
         }
         if (sy == null) sy = height * 0.4f
-        val base = sy!!
+        val hunt = troll.shift(v, height * v.focusHeight - sy!!, -height * 0.25f, maxOf(height * 0.25f, off - height * 0.30f))
+        val base = sy!! - hunt
 
         // Distance in lead lines from the one being sung, for the blur.
         val rank = IntArray(lines.size)
         var r = -1
         for ((i, ln) in lines.withIndex()) { if (!(ln.background || ln.dots || ln.credits.isNotEmpty())) r++; rank[i] = maxOf(0, r) }
         lines.indices.lastOrNull { states[it] == 'A' }?.let { blurFrom = it }
-        val here = aim ?: blurFrom
+        val here = v.held.takeIf { it in lines.indices } ?: sung ?: blurFrom
         // Looking around by hand: every line sharp and shown, as the desktop
         // does while its wheel holds the page -- the focus band would
         // otherwise leave nothing to scroll to past a few lines.
         val browsing = v.browse > 0.5f
+        val adrift = v.zeroG > 0f || v.clouds > 0f
+        troll.step(v, x0 * 2 + width, height.toFloat())
+        val last = ArrayList<() -> Unit>()
 
         for ((i, ln) in lines.withIndex()) {
             val top = base + offs[i]
@@ -480,6 +503,14 @@ class Spicy(private val v: View) : Renderer() {
                 continue
             }
             val st = states[i]
+            if (adrift && ln.credits.isEmpty()) {
+                val dist = if (here != null) abs(rank[i] - rank[here]) else 0
+                // The line being sung goes over the clouds of the rest.
+                if (v.clouds > 0f && st == 'A') last.add { trollLine(c, i, ln, lay, x0, width, top, pos, st, dist, height) }
+                else trollLine(c, i, ln, lay, x0, width, top, pos, st, dist, height)
+                continue
+            }
+            if (ln.credits.isNotEmpty() && v.creditsPin) { credits(c, ln, x0, pinCredits(v, top, h, height), width); continue }
             val want = if (st == 'A') 1.0 else if (st == 'N') NOT_SUNG_OP.toDouble() else SUNG_OP.toDouble()
             if (seen > height + 40 || seen + h < -40) {
                 if (st != ' ') { val t = opac[i]; if (t == null || t.b != want || t.dur > 0.0) opac[i] = Tween(want) }
@@ -504,9 +535,30 @@ class Spicy(private val v: View) : Renderer() {
                 var lvl = min(BLUR_STEP * dist, BLUR_MAX) * v.blurScale
                 lvl = Math.round(lvl * 4) / 4f
                 if (lvl < 0.3f || browsing) lvl = 0f
-                restingLine(c, i, ln, lay, fr[i], x0, width, top, st, Math.round(lvl), o, em)
+                restingLine(c, i, ln, lay, fr[i], x0, width, top, st, lvl, o, em)
             }
         }
+        for (draw in last) draw()
+    }
+
+    override val hunts = true
+
+    /** One line under No gravity or Clouds; sung and past words in the sung colour, as Spicy shows them. */
+    private fun trollLine(c: Canvas, i: Int, ln: Line, lay: Lay, x0: Float, width: Float, top: Float, pos: Double,
+                          st: Char, dist: Int, height: Int) {
+        if (lay.rows.isEmpty()) return
+        val clouds = v.clouds > 0f
+        if (clouds && dist > 3 || !clouds && (top > 2 * height || top + lay.h < -height)) return
+        val act = if (st == 'N') 0f else 1f
+        val alpha = if (st == 'A') 1f else if (st == 'N') NOT_SUNG_OP else SUNG_OP
+        val rf = lay.romanFace
+        val sheet = Sheet(lay.rows, lay.face, baseline(lay, 0f, 0),
+                          if (lay.rows.size > 1) lay.text(1) - lay.text(0) else lay.pitch, lay.roman, rf,
+                          lay.tops.last() + lay.pitch * 0.1f + (rf?.ascent() ?: 0f), (rf?.height() ?: 0f) * 1.04f)
+        val w = x0 * 2 + width
+        val white = 0xFFFFFFFF.toInt()
+        if (clouds) troll.cloud(c, v, i, ln.text, sheet, x0 + lay.shift, top, pos, act, alpha, dist, x0, width, w, height.toFloat(), white, v.sungColor(ln))
+        else troll.loose(c, v, i, sheet, x0 + lay.shift, top, pos, act, alpha, w, height.toFloat(), white, v.sungColor(ln))
     }
 
     /**
@@ -521,7 +573,7 @@ class Spicy(private val v: View) : Renderer() {
         for (i in lines.indices) {
             val ln = lines[i]
             val lay = lay(i, width)
-            val y = top0 + off
+            val y = if (ln.credits.isEmpty()) top0 + off else pinCredits(v, top0 + off, lay.h, height)
             markAt(i, v.anchor() + off, maxOf(lay.h, 1f), x0, x0 + width)
             if (y + lay.h > -40 && y < height + 40) {
                 if (ln.credits.isNotEmpty()) credits(c, ln, x0, y, width)
@@ -530,6 +582,10 @@ class Spicy(private val v: View) : Renderer() {
                     paint.set(lay.face.paint); paint.shader = null
                     paint.color = 0xFFFFFFFF.toInt()
                     for (f in fragsOf(i, lay)) c.drawText(f.core, ox + f.x, baseline(lay, y, f.row), paint)
+                    lay.reads?.let { rd ->
+                        paint.set(rd.face.paint); paint.color = 0xFFFFFFFF.toInt()
+                        for (r in lay.rows.indices) rd.each(r, ox, baseline(lay, y, r), lay.face) { m, mx, my, _ -> c.drawText(m.text, mx, my, paint) }
+                    }
                     roman(c, lay, ox, y, 1f)
                 }
             }
@@ -550,7 +606,7 @@ class Spicy(private val v: View) : Renderer() {
 
     private fun baseline(lay: Lay, top: Float, row: Int): Float {
         val fm = lay.face
-        return top + row * lay.pitch + (lay.pitch - fm.height()) / 2 + fm.ascent()
+        return top + lay.text(row) + (lay.pitch - fm.height()) / 2 + fm.ascent()
     }
 
     private fun gate(f: Frag): Float = if (v.popMin <= 0f || f.s == null || f.e == null) 1f
@@ -595,14 +651,14 @@ class Spicy(private val v: View) : Renderer() {
      * part already sung.
      */
     private fun glow(c: Canvas, text: String, x: Float, y: Float, radius: Float, alpha0: Float, face: Face,
-                     lit: Pair<Float, Float>? = null) {
+                     lit: Pair<Float, Float>? = null, ink: Int = 0xFFFFFFFF.toInt()) {
         var a = alpha0 * v.glowScale
         if (a <= 0.004f || radius <= 0.5f) return
         glowPaint.set(face.paint)
         glowPaint.shader = lit?.let { (xa, xb) ->
             LinearGradient(xa, 0f, if (abs(xb - xa) < 0.5f) xa + 0.5f else xb, 0f,
-                0xFFFFFFFF.toInt(), 0x00FFFFFF, Shader.TileMode.CLAMP) }
-        glowPaint.color = 0xFFFFFFFF.toInt()
+                ink or 0xFF000000.toInt(), ink and 0x00FFFFFF, Shader.TileMode.CLAMP) }
+        glowPaint.color = ink or 0xFF000000.toInt()
         glowPaint.maskFilter = android.graphics.BlurMaskFilter(radius * v.density, android.graphics.BlurMaskFilter.Blur.NORMAL)
         while (a > 0.004f) {
             glowPaint.alpha = (255 * min(1f, a)).toInt()
@@ -638,6 +694,9 @@ class Spicy(private val v: View) : Renderer() {
         val ox = x0 + lay.shift
         val fm = lay.face
         val rtl = frs.any { rtl(it.core) }
+        // Glow colour: the line's sung colour at full value, or white (the desktop's
+        // glow_tint_of, 2026-12-13); the dots stay white.
+        val gink = glowInk(v, sung)
         val every = v.wordGlow
         val longGlow = v.popGlow
         paint.set(fm.paint)
@@ -667,8 +726,8 @@ class Spicy(private val v: View) : Renderer() {
             val passed = every > 0f && f.s != null && pos >= f.s
             if (passed || held > 0.004f) {
                 val lit = litSpan(f, bx, pos, rtl)
-                if (passed) glow(c, f.core, bx, base + lift, 6f, 0.25f * every * o, fm, lit)
-                if (held > 0.004f) glow(c, f.core, bx, base + lift, 6f, 0.35f * longGlow * held.toDouble().pow(0.7).toFloat() * o, fm, lit)
+                if (passed) glow(c, f.core, bx, base + lift, 6f, 0.25f * every * o, fm, lit, gink)
+                if (held > 0.004f) glow(c, f.core, bx, base + lift, 6f, 0.35f * longGlow * held.toDouble().pow(0.7).toFloat() * o, fm, lit, gink)
             }
             if (f.letters != null) {
                 val s = f.s!!; val e = f.e!! - LETTER_TRIM
@@ -688,7 +747,7 @@ class Spicy(private val v: View) : Renderer() {
                     c.translate(lcx, cy); c.scale(lsc, lsc); c.translate(-lcx, -cy)
                     paint.shader = gradient(x, lt.w, gp, a1 * o, a2 * o, sung)
                     c.drawText(lt.ch, x, y, paint)
-                    glow(c, lt.ch, x, y, 4 + 12 * lg, lg * LETTER_GLOW_OP * o, fm)
+                    glow(c, lt.ch, x, y, 4 + 12 * lg, lg * LETTER_GLOW_OP * o, fm, ink = gink)
                     c.restore()
                 }
             } else {
@@ -697,39 +756,84 @@ class Spicy(private val v: View) : Renderer() {
                 val g = (f.g?.p ?: 0.0).toFloat()
                 paint.shader = gradient(bx, f.w, gp, a1 * o, a2 * o, sung, rtl)
                 c.drawText(f.core, bx, base + lift, paint)
-                glow(c, f.core, bx, base + lift, 4 + 2 * g, g * 0.35f * o, fm)
+                glow(c, f.core, bx, base + lift, 4 + 2 * g, g * 0.35f * o, fm, ink = gink)
             }
             c.restore()
         }
         paint.shader = null
+        // Each reading rides the word under it, and lights as the wipe crosses its own characters.
+        lay.reads?.let { rd ->
+            paint.set(rd.face.paint)
+            for (r in lay.rows.indices) rd.each(r, ox, baseline(lay, top, r), fm) { m, mx, my, mw ->
+                val at = readAt(m, rd.face, rd.place)
+                val f = frs.firstOrNull { it.row == r && at >= it.x && at <= it.x + it.w }
+                val fl = f?.let { flightOf(v.floatUp, it.s, pos, it.e, fm.height()) }
+                val left = fl?.left ?: 1f
+                if (left > 0.01f) {
+                    val frac = if (f == null) progress(pos, m.start, m.end).toFloat()
+                               else ((ox + f.x + f.w * progress(pos, f.s, f.e).toFloat() - mx) / maxOf(1e-6f, mw)).coerceIn(0f, 1f)
+                    paint.shader = gradient(mx, mw, -20f + 120f * frac, a1 * o0 * left, a2 * o0 * left, sung)
+                    c.drawText(m.text, mx, my + (f?.let { look(it).second * em } ?: 0f) - (fl?.lift ?: 0f), paint)
+                }
+            }
+            paint.shader = null
+        }
         roman(c, lay, ox, top, o0)
     }
 
-    private fun roman(c: Canvas, lay: Lay, ox: Float, top: Float, o: Float) {
+    private fun roman(c: Canvas, lay: Lay, ox: Float, top: Float, o: Float, soft: android.graphics.MaskFilter? = null) {
         val rf = lay.romanFace ?: return
         paint.set(rf.paint); paint.shader = null
+        paint.maskFilter = soft
         paint.color = 0xFFFFFFFF.toInt(); paint.alpha = (255 * 0.7f * o).toInt().coerceIn(0, 255)
-        var y = top + lay.rows.size * lay.pitch + lay.pitch * 0.1f + rf.ascent()
+        var y = top + lay.tops.last() + lay.pitch * 0.1f + rf.ascent()
         for (row in lay.roman) {
             for ((n, f) in row.withIndex()) c.drawText(if (n == 0) f.text.trimStart() else f.text, ox + f.x, y, paint)
             y += rf.height() * 1.04f
         }
     }
 
-    /** A line not being sung: faint, and blurred by its distance -- drawn once per blur level and kept. */
+    /**
+     * A line not being sung: faint, and blurred by its distance -- drawn once
+     * per blur level and kept (renderers.py _shadow_line).
+     *
+     * The blur is a true Gaussian at the level in device pixels, as the
+     * desktop's `_gauss(lvl * dpr)` and Spicy's own CSS blur draw it. It was a
+     * shrink-and-stretch (softScale), whose stretch of a small picture showed
+     * as blocks more the further a line sat from the middle; and its picture
+     * was cut to the rows' pitch plus a pad in raw pixels, so a face whose ink
+     * ran past the pitch lost the bottom of its letters.
+     */
     private fun restingLine(c: Canvas, i: Int, ln: Line, lay: Lay, frs: List<Frag>, x0: Float, width: Float,
-                            top: Float, st: Char, blur: Int, o: Float, em: Float) {
+                            top: Float, st: Char, blur: Float, o: Float, em: Float) {
         val (a1, a2) = if (ln.background) 0.6f to 0.3f else 0.85f to 0.5f
         val alpha = (if (st == 'N') a2 else a1) * o
-        val settled = frs.all { it.rest || it.sc == null || (it.sc!!.asleep() && it.y!!.asleep()) }
+        val settled = frs.all { f ->
+            (f.rest || f.sc == null || (f.sc!!.asleep() && f.y!!.asleep())) &&
+                f.letters.orEmpty().all { it.sc == null || (it.sc!!.asleep() && it.y!!.asleep()) }
+        }
         val color = if (st == 'S') v.sungColor(ln) else 0xFFFFFFFF.toInt()
-        if (blur <= 0 || !settled) {
+        // CSS blur(px) is a standard deviation; Skia's radius is 1.732 of one past half a pixel.
+        val sigma = blur * v.density / 2f
+        if (sigma <= 0.5f || !settled) {
             ink(c, ln, lay, frs, x0, top, color, alpha, em)
             return
         }
-        val k = i to blur * 10 + (if (st == 'S') 1 else 0)
-        val hit = pics[k] ?: run {
-            val pad = 10 + blur * 3
+        val k = i to Math.round(blur * 4) * 2 + (if (st == 'S') 1 else 0)
+        var hit = pics[k]
+        if (hit == null && builds <= 0) {
+            // Out of ration this frame: the same line at the nearest level already drawn.
+            val want = Math.round(blur * 4)
+            hit = pics.entries.filter { it.key.first == i && it.key.second % 2 == k.second % 2 }
+                .minByOrNull { abs(it.key.second / 2 - want) }?.value
+        }
+        if (hit == null) {
+            builds--
+            val fm = lay.face
+            // The ink's own reach past the rows (a tall face, the 105% swell,
+            // the lift) and the blur's three deviations.
+            val over = maxOf(0f, (fm.height() - lay.pitch) / 2f) + em * 0.12f
+            val pad = Math.ceil((over + sigma * 3f + 2f).toDouble()).toInt()
             val w = (width + pad * 2).toInt().coerceAtLeast(1)
             val h = (lay.h + pad * 2).toInt().coerceAtLeast(1)
             val bmp = runCatching { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }.getOrNull() ?: run {
@@ -737,11 +841,10 @@ class Spicy(private val v: View) : Renderer() {
             }
             val bc = Canvas(bmp)
             bc.translate(pad - x0, pad - top)
-            ink(bc, ln, lay, frs, x0, top, color, 1f, em)
-            val soft = softScale(bmp, blurFactor(blur))
-            if (soft !== bmp) bmp.recycle()
+            ink(bc, ln, lay, frs, x0, top, color, 1f, em,
+                android.graphics.BlurMaskFilter((sigma - 0.5f) / 0.57735f, android.graphics.BlurMaskFilter.Blur.NORMAL))
             if (pics.size > 80) { pics.values.first().first.recycle(); pics.remove(pics.keys.first()) }
-            (soft to pad).also { pics[k] = it }
+            hit = (bmp to pad).also { pics[k] = it }
         }
         paint.shader = null
         paint.alpha = (255 * alpha).toInt().coerceIn(0, 255)
@@ -749,10 +852,12 @@ class Spicy(private val v: View) : Renderer() {
         paint.alpha = 255
     }
 
-    private fun ink(c: Canvas, ln: Line, lay: Lay, frs: List<Frag>, x0: Float, top: Float, color: Int, alpha: Float, em: Float) {
+    private fun ink(c: Canvas, ln: Line, lay: Lay, frs: List<Frag>, x0: Float, top: Float, color: Int, alpha: Float, em: Float,
+                    soft: android.graphics.MaskFilter? = null) {
         val ox = x0 + lay.shift
         val fm = lay.face
         paint.set(fm.paint); paint.shader = null
+        paint.maskFilter = soft
         paint.color = color; paint.alpha = (255 * alpha).toInt().coerceIn(0, 255)
         for (f in frs) {
             val base = baseline(lay, top, f.row)
@@ -775,7 +880,13 @@ class Spicy(private val v: View) : Renderer() {
             }
             c.restore()
         }
-        roman(c, lay, ox, top, alpha)
+        lay.reads?.let { rd ->
+            paint.set(rd.face.paint); paint.maskFilter = soft
+            paint.color = color; paint.alpha = (255 * alpha).toInt().coerceIn(0, 255)
+            for (r in lay.rows.indices) rd.each(r, ox, baseline(lay, top, r), fm) { m, mx, my, _ -> c.drawText(m.text, mx, my, paint) }
+        }
+        roman(c, lay, ox, top, alpha, soft)
+        paint.maskFilter = null
     }
 
     /** A gap line: shown only while it is on, springing shut early (renderers.py _dot_line). */

@@ -6,6 +6,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -28,6 +29,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -69,6 +78,8 @@ data class NowInfo(
     val repeat: Int = Player.REPEAT_MODE_OFF,
     val canShuffle: Boolean = false,
     val canRepeat: Boolean = false,
+    /** What its sound really is ("FLAC  24-bit / 96 kHz"), or empty. */
+    val quality: String = "",
     /** The seek bar as the song's waveform (`home_seek_wave`): the file it is read from, or empty. */
     val waveOf: String = "",
 )
@@ -80,6 +91,8 @@ class NowActions(
     val previous: () -> Unit,
     /** Seek the PLAYER to this many seconds in. */
     val seek: (Double) -> Unit,
+    /** Whether the player will take a seek (Spotify Free won't), so the bar is left still. */
+    val canSeek: () -> Boolean = { true },
     val like: () -> Unit,
     /** The sheet behind ⋯: the followed player, the sources' answers, edit, search, report. */
     val more: () -> Unit,
@@ -145,24 +158,74 @@ fun NowSheet(
     set: Settings,
     background: @Composable () -> Unit,
     lyrics: @Composable (Modifier) -> Unit,
+    /** Drawn over the lyrics, top left, outside their fade (the debug overlay). */
+    hud: @Composable (Modifier) -> Unit = {},
     /** The record's animated cover, where there is one and it is wanted. */
     motion: (@Composable (Modifier) -> Unit)?,
+    /** Visualiser on cover: drawn where the cover would be, in its place. */
+    coverViz: (@Composable (Modifier) -> Unit)? = null,
     reviewCount: Int,
     onReview: () -> Unit,
     page: SongPage = SongPage(),
     /** Bumped to scroll the cover view down to the song page. */
     songFocus: Int = 0,
     onSongFocused: () -> Unit = {},
+    /** Told when the remote stands on the words and when it leaves them. */
+    onWords: (Boolean) -> Unit = {},
 ) {
     val h = hueOf(now.palette)
+    val tv = isTv()
+    // On a TV the remote starts on Play, with every control a press away; full
+    // screen is nothing but the words, so there it starts on them.
+    val playFocus = remember { FocusRequester() }
+    val wordsFocus = remember { FocusRequester() }
+    LaunchedEffect(tv, full) {
+        if (!tv) return@LaunchedEffect
+        withFrameNanos { }
+        runCatching { (if (full && mode == NpMode.LYRICS) wordsFocus else playFocus).requestFocus() }
+    }
+    if (tv) DisposableEffect(Unit) { onDispose { onWords(false) } }
+    /** To the line before or after; false where there is none, and the key moves the remote on. */
+    fun line(step: Int): Boolean {
+        val starts = page.lines.filter { !it.background }.mapNotNull { it.start }.distinct().sorted()
+        val here = now.clock() - page.shift
+        val to = (if (step > 0) starts.firstOrNull { it > here + 0.05 } else starts.lastOrNull { it < here - 1.0 }) ?: return false
+        if (act.canSeek()) act.seek(to + page.shift)
+        return true
+    }
+    // Up and down go line by line, OK plays and pauses, left and right go to
+    // what is beside the words. With no words there are buttons in their
+    // place, and those are what it stands on.
+    val onWordsKeys = if (!tv || page.lines.isEmpty()) Modifier else Modifier.focusRequester(wordsFocus).onFocusChanged { onWords(it.isFocused) }
+        .onKeyEvent { ev ->
+            if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
+            when {
+                ev.key == Key.DirectionUp -> line(-1)
+                ev.key == Key.DirectionDown -> line(1)
+                ev.isOk -> { act.toggle(); true }
+                else -> false
+            }
+        }.focusable()
     var pull by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
     Box(Modifier.fillMaxSize().graphicsLayer { translationY = pull.coerceAtLeast(0f) }
         .background(Mild.BASE)) {
         background()
+        // A phone on its side: the controls down the left, the words (or
+        // the queue, or the cover and the song's page) the whole height of
+        // the right -- stacked, the header and the transport left the lyrics
+        // a sliver.
+        val landscape = sideways()
         if (full && mode == NpMode.LYRICS) {
             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                Fade(Modifier.fillMaxSize().padding(top = 56.dp)) { lyrics(Modifier.fillMaxSize().padding(horizontal = 12.dp)) }
+                // On its side no row is kept for the close button: it floats in the corner, past the ends of the lines.
+                val gap = if (landscape) 28.dp else 12.dp
+                Box(Modifier.fillMaxSize().padding(top = if (landscape) 0.dp else 56.dp)) {
+                    Fade(Modifier.fillMaxSize()) {
+                        lyrics(Modifier.fillMaxSize().padding(start = gap, end = if (landscape) 60.dp else gap).then(onWordsKeys))
+                    }
+                    hud(Modifier.align(Alignment.TopStart).padding(horizontal = gap))
+                }
                 Box(Modifier.align(Alignment.TopEnd).padding(14.dp)) {
                     RoundIcon(Icons.closeBold, "Leave full screen", glyph = 16.dp, tint = Mild.INK,
                               bg = Color(16, 16, 21).copy(alpha = 0.45f)) { act.full(false) }
@@ -170,12 +233,29 @@ fun NowSheet(
             }
             return@Box
         }
-        // A phone on its side: the controls down the left, the words (or
-        // the queue, or the song's page) the whole height of the right --
-        // stacked, the header and the transport left the lyrics a sliver.
-        val conf = androidx.compose.ui.platform.LocalConfiguration.current
-        val landscape = conf.screenWidthDp > conf.screenHeightDp && conf.screenHeightDp < 600
-        val artMax = (conf.screenHeightDp - 120).coerceAtLeast(120).dp
+        val art: @Composable (Dp) -> Unit = { round ->
+            if (coverViz != null) coverViz(Modifier.fillMaxSize())
+            else {
+                BitmapArt(now.cover, now.album.ifBlank { now.title }, Modifier.fillMaxSize(), radius = round, hue = h)
+                // The animated cover on the small ones too, not only on the song page.
+                motion?.invoke(Modifier.fillMaxSize().clip(RoundedCornerShape(round)))
+            }
+        }
+        val sound: @Composable () -> Unit = {
+            if (now.quality.isNotEmpty()) Text(now.quality, color = Mild.INK.copy(alpha = 0.45f), fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                                               maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        val review: @Composable (Modifier) -> Unit = { m ->
+            if (reviewCount >= 0) Box(m.clickable(onClick = onReview)) {
+                Badge(if (reviewCount == 0) "Clean" else "$reviewCount to review", dark = true)
+            }
+        }
+        val songMenu: @Composable () -> Unit = {
+            MoreButton(Mild.INK, now.title) {
+                SongMenu.open = (queue.playing?.takeIf { it.title.equals(now.title, ignoreCase = true) }?.ref(queue.artOf(queue.playing!!))
+                    ?: SongRef(now.title, now.artist, now.album, null, now.length))
+            }
+        }
         val header: @Composable () -> Unit = {
                 Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp)
                     .pointerInput(Unit) {
@@ -197,9 +277,8 @@ fun NowSheet(
                         }
                     }
                     if (mode == NpMode.LYRICS) {
-                        if (reviewCount >= 0) Box(Modifier.padding(end = 4.dp).clickable(onClick = onReview)) {
-                            Badge(if (reviewCount == 0) "Clean" else "$reviewCount to review", dark = true)
-                        }
+                        // On its side this row is the controls' width: the badge sits over the words instead.
+                        if (!landscape) review(Modifier.padding(end = 4.dp))
                         Box(Modifier.size(40.dp).clip(CircleShape).clickable(onClick = onStyle)
                             .semantics { contentDescription = "Lyric style" }, contentAlignment = Alignment.Center) {
                             Text("Aa", color = Mild.INK, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
@@ -224,20 +303,25 @@ fun NowSheet(
                             scroll.animateScrollTo((scroll.value + titleY).coerceAtLeast(0))
                             onSongFocused()
                         }
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
-                            Fade(Modifier.fillMaxSize(), top = scroll.value > 0) { Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
+                        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                            // On its side the cover is as large as is seen whole, with the page's first line under it.
+                            val artMax = minOf(maxHeight - 76.dp, maxWidth - 56.dp).coerceAtLeast(120.dp)
+                            Fade(Modifier.fillMaxSize(), top = scroll.value > 0) { Column(Modifier.fillMaxSize().tvScroll(scroll).verticalScroll(scroll)) {
                                 val shrink by animateFloatAsState(if (now.playing || !now.has) 1f else 0.88f,
                                     spring(dampingRatio = 0.55f, stiffness = 300f), label = "cover")
-                                Box(Modifier.padding(start = 28.dp, end = 28.dp, top = 16.dp).then(
-                                        if (showTitle) Modifier.fillMaxWidth() else Modifier.align(Alignment.CenterHorizontally).widthIn(max = artMax))
+                                // On a TV it stands over the controls already.
+                                if (!tv) { Box((if (showTitle) Modifier.padding(start = 28.dp, end = 28.dp, top = 16.dp) else Modifier.padding(top = 16.dp)).then(
+                                        if (showTitle) Modifier.fillMaxWidth() else Modifier.align(Alignment.CenterHorizontally).width(artMax))
                                     .aspectRatio(1f)
                                     .graphicsLayer { scaleX = shrink; scaleY = shrink }
-                                    .shadow(30.dp, RoundedCornerShape(12.dp), ambientColor = Color.Black, spotColor = Color.Black)
+                                    .then(if (coverViz != null) Modifier else
+                                        Modifier.shadow(30.dp, RoundedCornerShape(12.dp), ambientColor = Color.Black, spotColor = Color.Black))
                                     .pointerInput(Unit) { detectTapGestures(onDoubleTap = { act.toggle() }, onTap = { onMode(NpMode.LYRICS) }) }) {
-                                    BitmapArt(now.cover, now.album.ifBlank { now.title }, Modifier.fillMaxSize(), radius = 12.dp, hue = h)
-                                    motion?.invoke(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)))
+                                    art(12.dp)
                                 }
-                                Row(Modifier.padding(start = 28.dp, end = 28.dp, top = 28.dp, bottom = 6.dp)
+                                }
+                                if (!showTitle) Spacer(Modifier.height(16.dp).onGloballyPositioned { titleY = it.positionInParent().y.toInt() })
+                                else Row(Modifier.padding(start = 28.dp, end = 28.dp, top = 28.dp, bottom = 6.dp)
                                     .onGloballyPositioned { titleY = it.positionInParent().y.toInt() },
                                     verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
@@ -247,14 +331,12 @@ fun NowSheet(
                                              maxLines = 1, overflow = TextOverflow.Ellipsis,
                                              modifier = Modifier.clickable(onClick = page.onArtist)
                                                  .semantics { contentDescription = "Open the artist ${now.artist}" })
+                                        sound()
                                     }
                                     if (now.has) Heart(now.liked, h, 22.dp, act.like)
-                                    if (now.has) MoreButton(Mild.INK, now.title) {
-                                        SongMenu.open = (queue.playing?.takeIf { it.title.equals(now.title, ignoreCase = true) }?.ref(queue.artOf(queue.playing!!))
-                                            ?: SongRef(now.title, now.artist, now.album, null, now.length))
-                                    }
+                                    if (now.has) songMenu()
                                 }
-                                if (now.has) SongPageBody(now, page, h) { onMode(NpMode.LYRICS) }
+                                if (now.has) SongPageBody(now, page, h, centred = !showTitle) { onMode(NpMode.LYRICS) }
                             } }
                         }
                     }
@@ -262,36 +344,67 @@ fun NowSheet(
                         if (showTitle) Row(Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 12.dp)
                             .clickable { onMode(NpMode.COVER) }, verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(52.dp)) {
-                                BitmapArt(now.cover, now.album, Modifier.fillMaxSize(), radius = 6.dp, hue = h)
-                                // The animated cover here too, not only on the song page.
-                                motion?.invoke(Modifier.fillMaxSize().clip(RoundedCornerShape(6.dp)))
+                                art(6.dp)
                             }
                             TwoLines(now.title, now.artist, Modifier.weight(1f).padding(start = 12.dp), Mild.INK,
                                      Mild.INK.copy(alpha = 0.62f), 16.sp, 13.5.sp)
                             if (now.has) Heart(now.liked, h, 20.dp, act.like)
                         }
                         if (mode == NpMode.LYRICS)
-                            Fade(Modifier.weight(1f).fillMaxWidth()) { lyrics(Modifier.fillMaxSize().padding(horizontal = 12.dp)) }
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                Fade(Modifier.fillMaxSize()) { lyrics(Modifier.fillMaxSize().padding(horizontal = 12.dp).then(onWordsKeys)) }
+                                hud(Modifier.align(Alignment.TopStart).padding(horizontal = 12.dp))
+                                if (landscape) review(Modifier.align(Alignment.TopEnd).padding(top = 12.dp, end = 12.dp))
+                            }
                         else Box(Modifier.weight(1f).fillMaxWidth()) { QueuePane(queue, set, now) }
                     }
                 }
 
         }
         if (landscape) Row(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(bottom = 4.dp)) {
-            Column(Modifier.fillMaxHeight().fillMaxWidth(0.42f)) {
+            // The same controls in the same places whichever of the three is open beside them.
+            Column(Modifier.fillMaxHeight().fillMaxWidth(CONTROLS_SHARE)) {
                 header()
-                if (mode != NpMode.COVER) Row(Modifier.padding(start = 24.dp, end = 24.dp, top = 2.dp).clickable { onMode(NpMode.COVER) },
-                        verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(48.dp)) {
-                        BitmapArt(now.cover, now.album, Modifier.fillMaxSize(), radius = 6.dp, hue = h)
-                        motion?.invoke(Modifier.fillMaxSize().clip(RoundedCornerShape(6.dp)))
+                // A TV has the room for the cover itself here, whichever of the three is beside it.
+                if (tv) Column(Modifier.weight(1f).fillMaxWidth(), Arrangement.Center, Alignment.CenterHorizontally) {
+                    BoxWithConstraints(Modifier.weight(1f, fill = false)) {
+                        Box(Modifier.size(minOf(maxHeight, maxWidth - 40.dp, 420.dp)).clip(RoundedCornerShape(12.dp))
+                            .clickable { onMode(if (mode == NpMode.COVER) NpMode.LYRICS else NpMode.COVER) }
+                            .semantics { contentDescription = if (mode == NpMode.COVER) "Lyrics" else "Song page" }) { art(12.dp) }
                     }
-                    TwoLines(now.title, now.artist, Modifier.weight(1f).padding(start = 12.dp), Mild.INK,
-                             Mild.INK.copy(alpha = 0.62f), 16.sp, 13.5.sp)
+                    Row(Modifier.padding(start = 24.dp, end = 12.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(now.title, color = Mild.INK, fontSize = 20.sp, fontWeight = FontWeight.Black, maxLines = 1,
+                                 overflow = TextOverflow.Ellipsis, lineHeight = 25.sp)
+                            Text(now.artist, color = Mild.INK.copy(alpha = 0.62f), fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                 modifier = Modifier.clickable(onClick = page.onArtist)
+                                     .semantics { contentDescription = "Open the artist ${now.artist}" })
+                            if (mode == NpMode.COVER) sound()
+                        }
+                        if (now.has) Heart(now.liked, h, 20.dp, act.like)
+                        if (now.has) songMenu()
+                    }
+                } else Row(Modifier.weight(1f).padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    // The small cover leads back to the large one; beside the large one there is only the name.
+                    val cover = mode == NpMode.COVER
+                    if (!cover) Box(Modifier.size(56.dp).clickable { onMode(NpMode.COVER) }.semantics { contentDescription = "Cover" }) {
+                        art(6.dp)
+                    }
+                    Column(Modifier.weight(1f).padding(start = if (cover) 0.dp else 12.dp)) {
+                        Text(now.title, color = Mild.INK, fontSize = if (cover) 21.sp else 17.sp, fontWeight = FontWeight.Black,
+                             maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = if (cover) 25.sp else 21.sp,
+                             modifier = Modifier.clickable { onMode(NpMode.COVER) })
+                        Text(now.artist, color = Mild.INK.copy(alpha = 0.62f), fontSize = if (cover) 15.5.sp else 14.sp,
+                             fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                             modifier = Modifier.clickable(onClick = page.onArtist)
+                                 .semantics { contentDescription = "Open the artist ${now.artist}" })
+                        if (cover) sound()
+                    }
                     if (now.has) Heart(now.liked, h, 20.dp, act.like)
+                    if (now.has && cover) songMenu()
                 }
-                Spacer(Modifier.weight(1f))
-                Transport(now, act, h, queue, mode, onMode, compact = true)
+                Transport(now, act, h, queue, mode, onMode, compact = true, playFocus = playFocus)
             }
             Column(Modifier.weight(1f).fillMaxHeight()) { body(false) }
         } else Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(bottom = 8.dp)) {
@@ -323,13 +436,13 @@ private fun Heart(on: Boolean, hue: Float, size: Dp, toggle: () -> Unit) =
 @UnstableApi
 @Composable
 private fun Transport(now: NowInfo, act: NowActions, h: Float, queue: Queue, mode: NpMode,
-                      onMode: (NpMode) -> Unit, compact: Boolean = false) {
+                      onMode: (NpMode) -> Unit, compact: Boolean = false, playFocus: FocusRequester? = null) {
     var scrub by remember { mutableStateOf<Float?>(null) }
     val len = now.length.coerceAtLeast(0.0)
     val position = now.clock()
     val frac = scrub ?: if (len > 0) (position / len).toFloat().coerceIn(0f, 1f) else 0f
     // On its side the buttons come down a size: the column is a third of the height it has upright.
-    val k = if (compact) 0.72f else 1f
+    val k = if (compact) 0.8f else 1f
     Column(Modifier.padding(start = if (compact) 20.dp else 28.dp, end = if (compact) 12.dp else 28.dp, top = if (compact) 6.dp else 14.dp)) {
         var widthPx by remember { mutableFloatStateOf(1f) }
         Box(Modifier.fillMaxWidth().height(20.dp)
@@ -339,10 +452,16 @@ private fun Transport(now: NowInfo, act: NowActions, h: Float, queue: Queue, mod
             }
             .pointerInput(len) {
                 detectHorizontalDragGestures(
-                    onDragStart = { o -> scrub = (o.x / widthPx).coerceIn(0f, 1f) },
+                    onDragStart = { o -> if (act.canSeek()) scrub = (o.x / widthPx).coerceIn(0f, 1f) },
                     onDragEnd = { scrub?.let { if (len > 0) act.seek(it * len) }; scrub = null },
                     onDragCancel = { scrub = null },
-                ) { change, _ -> scrub = (change.position.x / widthPx).coerceIn(0f, 1f) }
+                ) { change, _ -> if (scrub != null) scrub = (change.position.x / widthPx).coerceIn(0f, 1f) }
+            }
+            // Five seconds a press on a remote.
+            .tvKeys { ev ->
+                val by = when (ev.key) { Key.DirectionLeft -> -5.0; Key.DirectionRight -> 5.0; else -> return@tvKeys false }
+                if (len > 0 && act.canSeek()) act.seek((now.clock() + by).coerceIn(0.0, len))
+                true
             }
             .semantics { contentDescription = "Position in the song" }) {
             val wave = rememberSeekWave(now.waveOf)
@@ -385,7 +504,8 @@ private fun Transport(now: NowInfo, act: NowActions, h: Float, queue: Queue, mod
             Cell(1.2f) { RoundIcon(Icons.backward, "Previous", size = 64.dp * k, glyph = 40.dp * k, tint = Mild.INK, onClick = act.previous) }
             Cell(1.2f) {
                 RoundIcon(if (now.playing) Icons.pauseFill else Icons.playFill, if (now.playing) "Pause" else "Play",
-                          size = 72.dp * k, glyph = 48.dp * k, tint = Mild.INK, onClick = act.toggle)
+                          size = 72.dp * k, glyph = 48.dp * k, tint = Mild.INK,
+                          modifier = if (playFocus != null) Modifier.focusRequester(playFocus) else Modifier, onClick = act.toggle)
             }
             Cell(1.2f) { RoundIcon(Icons.forward, "Next", size = 64.dp * k, glyph = 40.dp * k, tint = Mild.INK, onClick = act.next) }
             Cell(1f) {
@@ -419,14 +539,15 @@ private fun FootButton(icon: androidx.compose.ui.graphics.vector.ImageVector, la
 
 /** The song page's cards, under the cover's title. */
 @Composable
-private fun SongPageBody(now: NowInfo, page: SongPage, h: Float, openLyrics: () -> Unit) {
+private fun SongPageBody(now: NowInfo, page: SongPage, h: Float, centred: Boolean = false, openLyrics: () -> Unit) {
     val card = Modifier.padding(start = 20.dp, end = 20.dp, top = 14.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
         .background(Color.Black.copy(alpha = 0.16f))
     // The facts line: album, length, plays.
     val facts = listOfNotNull(now.album.takeIf { it.isNotBlank() }, now.length.takeIf { it > 0 }?.let { mmss(it) },
         page.plays.takeIf { it > 0 }?.let { "you’ve played it $it time" + if (it == 1) "" else "s" })
     if (facts.isNotEmpty()) Text(facts.joinToString(" · "), color = Mild.INK.copy(alpha = 0.55f), fontSize = 13.5.sp,
-        fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 28.dp, end = 28.dp, top = 2.dp)
+        fontWeight = FontWeight.Medium, textAlign = if (centred) androidx.compose.ui.text.style.TextAlign.Center else null,
+        modifier = Modifier.then(if (centred) Modifier.fillMaxWidth() else Modifier).padding(start = 28.dp, end = 28.dp, top = 2.dp)
             .clickable(enabled = now.album.isNotBlank(), onClick = page.onAlbum))
 
     val song = page.song
@@ -514,10 +635,11 @@ private fun QueuePane(queue: Queue, set: Settings, now: NowInfo) {
             onMove = { from, to -> queue.moveUpNext(mine[from].index, mine[to].index) }) { at, handle ->
             val t = rows[at]
             Row(Modifier.fillMaxWidth().height(64.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).combinedClickable(onClick = { queue.skipTo(at) }, onLongClick = { SongMenu.open = t.ref(queue.artOf(t)) }),
+                Row(Modifier.weight(1f).tvHeld { SongMenu.open = t.ref(queue.artOf(t)) }.combinedClickable(onClick = { queue.skipTo(at) }, onLongClick = { SongMenu.open = t.ref(queue.artOf(t)) }),
                     verticalAlignment = Alignment.CenterVertically) {
                     Art(t.uri, queue.artOf(t), 96, t.album, Modifier.size(44.dp), radius = 6.dp)
-                    TwoLines(t.title, t.artist, Modifier.weight(1f).padding(start = 12.dp), Mild.INK, Mild.INK.copy(alpha = 0.55f))
+                    TwoLines(t.title, if (queue.isGuest(t.id)) "${t.artist} · Added by a listener" else t.artist,
+                             Modifier.weight(1f).padding(start = 12.dp), Mild.INK, Mild.INK.copy(alpha = 0.55f))
                 }
                 Box(handle.size(48.dp, 64.dp).semantics { contentDescription = "Drag ${t.title}" },
                     contentAlignment = Alignment.Center) { Glyph(Icons.grip, 18.dp, Mild.INK.copy(alpha = 0.45f)) }
@@ -532,7 +654,7 @@ private fun QueuePane(queue: Queue, set: Settings, now: NowInfo) {
                                      else "When the queue runs out, playing stops.",
                 color = Mild.INK.copy(alpha = 0.5f), fontSize = 13.5.sp, modifier = Modifier.padding(horizontal = 4.dp))
             for ((at, t) in auto) {
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).tvHeld { SongMenu.open = t.ref(queue.artOf(t)) }
                     .combinedClickable(onClick = { queue.skipTo(at) }, onLongClick = { SongMenu.open = t.ref(queue.artOf(t)) }).padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Art(t.uri, queue.artOf(t), 96, t.album, Modifier.size(44.dp), radius = 6.dp)
@@ -565,13 +687,16 @@ private fun RemoteQueue(host: ConnectHost, p: lyrics.connect.Playing) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         Row(Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.Bottom) {
             ShelfTitle("Next up", Modifier.weight(1f), Mild.INK)
-            Text(if (p.queue.isEmpty()) "Nothing queued" else "${p.queue.size} song" + if (p.queue.size == 1) "" else "s",
+            val mine = p.queue.count { !it.auto }
+            Text(if (mine == 0) "Nothing queued" else "$mine song" + if (mine == 1) "" else "s",
                  color = Mild.INK.copy(alpha = 0.55f), fontSize = 13.5.sp, fontWeight = FontWeight.Medium,
                  modifier = Modifier.padding(bottom = 4.dp))
         }
         Text("On ${p.device}", color = Mild.INK.copy(alpha = 0.55f), fontSize = 13.5.sp,
              modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp))
         for ((at, r) in p.queue.withIndex()) {
+            if (r.auto && p.queue.getOrNull(at - 1)?.auto != true)
+                ShelfTitle("Autoplay", Modifier.padding(start = 4.dp, top = 22.dp, bottom = 8.dp), Mild.INK)
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
                 .clickable { host.session.command("jump", at.toDouble(), p.queueKey) }.padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -599,13 +724,21 @@ fun Reorderable(items: List<Int>, rowHeight: Dp, dragBg: Color, onMove: (Int, In
     var held by remember { mutableStateOf<Int?>(null) }      // the item being dragged
     var start by remember { mutableIntStateOf(-1) }
     var dy by remember { mutableFloatStateOf(0f) }
+    // The place a remote has picked up.
+    var carried by remember { mutableIntStateOf(-1) }
+    val spots = remember(items.size) { List(items.size) { FocusRequester() } }
     Column {
         for (item in order) key(item) {
-            val dragging = held == item
+            val dragging = held == item || carried == order.indexOf(item)
             Box(Modifier.fillMaxWidth().zIndex(if (dragging) 3f else 1f)
                 .graphicsLayer { translationY = if (dragging) dy else 0f }
                 .then(if (dragging) Modifier.shadow(14.dp, RoundedCornerShape(10.dp)).clip(RoundedCornerShape(10.dp)).background(dragBg) else Modifier)) {
-                val handle = Modifier.pointerInput(item, items) {
+                val place = order.indexOf(item)
+                val handle = Modifier.focusRequester(spots[place]).tvHandle(carried == place, { carried = if (it) place else if (carried == place) -1 else carried }) { by ->
+                    val to = place + by
+                    // The rows are places: the remote goes to the place the song went to.
+                    if (to in items.indices) { carried = to; onMove(place, to); runCatching { spots[to].requestFocus() } }
+                }.pointerInput(item, items) {
                     detectDragGestures(
                         onDragStart = { held = item; start = order.indexOf(item); dy = 0f },
                         onDragEnd = {

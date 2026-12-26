@@ -108,7 +108,7 @@ object Floating {
     fun appVisible(context: Context, shown: Boolean) {
         app = context.applicationContext
         Follow.get(context).visible = shown
-        main.post { refresh(); if (!shown) check() }
+        main.post { if (shown) watch(context); refresh(); if (!shown) check() }
     }
 
     private fun refresh() {
@@ -121,12 +121,16 @@ object Floating {
     // ---------------------------------------------------------------- the players watched
 
     private var sessionsWatched = false
+
+    /** A player changed since [takeMoved] was last asked: the screen asks the players again at once. */
+    @Volatile private var moved = false
+    fun takeMoved(): Boolean = moved.also { moved = false }
     private val watched = HashMap<MediaController, MediaController.Callback>()
 
-    /** From the notification listener: watch the players, and pop up when a song starts. */
-    fun watch(context: Context, listener: ComponentName) {
+    /** Watch the players, once notification access is given: from the start, from the app's screen and from the listener. */
+    fun watch(context: Context, listener: ComponentName = ComponentName(context, lyrics.media.MildNotificationListener::class.java)) {
         app = context.applicationContext
-        if (sessionsWatched) return
+        if (sessionsWatched || !lyrics.media.NowPlaying(context).allowed()) return
         val msm = context.getSystemService(MediaSessionManager::class.java) ?: return
         val onChange = MediaSessionManager.OnActiveSessionsChangedListener { list -> rewatch(list.orEmpty()) }
         runCatching {
@@ -154,8 +158,12 @@ object Floating {
      * every song, the user found that too much); it opens from its button in Now Playing.
      */
     private fun check() {
+        moved = true
         val ctx = app ?: return
         Strip.refresh(ctx)
+        // Connect's stand-in for another device has no sound here: Counting stops by itself.
+        val playing = watched.keys.filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }.map { it.packageName.orEmpty() }
+        if (Counting.worth(playing, ctx.packageName, LastFm.get(ctx).takesOthers)) Counting.look(ctx)
     }
 
     // ---------------------------------------------------------------- the window
@@ -357,7 +365,7 @@ private fun Mini(ctx: Context, set: Settings, onDrag: (Float, Float) -> Unit, on
     val offsets = remember { Offsets(ctx) }
     val key = remember(reading?.meta?.title, reading?.meta?.artist) { songKey(reading?.meta?.title ?: "", reading?.meta?.artist ?: "") }
     val outDelay = if (reading?.outHere == true) lyrics.media.OutDelay.delay() else 0.0
-    val at = pos - (set.offset + offsets.extra(key)) - outDelay
+    val at = pos - (set.offset + offsets.extra(key, held)) - outDelay
     val cover = rememberCover(reading, 200, f.nowPlaying)
     val ink = Color.White
     val shape = RoundedCornerShape(18.dp)
@@ -382,7 +390,7 @@ private fun Mini(ctx: Context, set: Settings, onDrag: (Float, Float) -> Unit, on
         Spacer(Modifier.height(12.dp))
         val st = miniState(rows, at)
         if (st == null) {
-            Text(when { reading == null -> "…"; held == null -> "Looking for the words…"; else -> "No lyrics for this song" },
+            Text(when { reading == null -> "…"; held == null -> "Looking for the words…"; Sends.held -> Sends.HELD_SAYS; else -> "No lyrics for this song" },
                  color = ink.copy(alpha = 0.5f), fontSize = 16.sp, fontWeight = FontWeight.Bold)
         } else {
             val (lead, bg, after) = st

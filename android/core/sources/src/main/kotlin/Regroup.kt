@@ -215,6 +215,63 @@ fun regroup(a: List<String>, b: List<String>, bit: List<JsonObject>,
 }
 
 
+private val WHOLE_ASIDE = Regex("\\s*[(（\\[【]([^)）\\]】]{1,60})[)）\\]】]")
+
+/**
+ * Lines still bare after the pairing: the donor's stream cut at our breaks, as
+ * the blends do (Hurricane's "And when you shoot"), and an echo we write as a
+ * line of its own where the donor files it as a backing group ("(All I want)"
+ * on Conro's All I Want).
+ */
+private fun lendRest(bit: List<JsonObject>, dit: List<JsonObject>, mate: Map<Int, Int>,
+                     take: MutableMap<Int, Placed>) {
+    fun JsonObject.at() = numOf("StartTime")
+    fun JsonObject.till() = numOf("EndTime")
+    fun next(i: Int) = bit.getOrNull(i + 1)?.let { lineStart(it) }
+    val held = take.values.map { it.syls.first().at() to it.syls.last().till() }.toMutableList()
+    fun ms(t: Double) = Math.round(t * 1000)
+
+    /** Whether the relay kept to the donor's own onsets: the first two words on
+     *  them, and under a quarter of the words cut out of another's. */
+    fun sung(got: List<JsonObject>, lent: List<JsonObject>): Boolean {
+        val at = lent.map { ms(it.at()) }.toSet()
+        val new = got.map { ms(it.at()) !in at }
+        return new.take(2).none { it } && new.count { it } < new.size / 4.0
+    }
+    fun taken(s: List<JsonObject>) = held.any { (a, e) -> minOf(e, s.last().till()) - maxOf(a, s.first().at()) > 0.05 }
+
+    if (take.size < bit.size) {
+        val cut = onClock(bit, dit, mate, restream(bit, dit) ?: List(bit.size) { null })
+        for ((i, got) in (cut ?: emptyList()).withIndex()) {
+            if (i in take || got == null) continue
+            val free = leadSyls(got).filter { y -> held.none { (s, e) -> s <= y.at() && y.at() < e - 0.05 } }
+            val syls = (if (free.isEmpty()) null else relay(lineText(bit[i]), free, RECUT_LIKE))
+                ?.map { it.toJson() } ?: continue
+            if (!sung(syls, free) || !fits(syls, lineStart(bit[i]), next(i)) || taken(syls)) continue
+            take[i] = Placed(got.at(), got.till(), syls)
+            held.add(syls.first().at() to syls.last().till())
+        }
+    }
+    val clock = take.entries.mapNotNull { (i, p) -> lineStart(bit[i])?.let { s -> p.start?.let { s to it } } }
+        .sortedWith(compareBy({ it.first }, { it.second }))
+    if (clock.isEmpty()) return
+    val groups = dit.flatMap { (it["Background"] as? JsonArray).orEmpty() }
+        .mapNotNull { (it as? JsonObject)?.let(::syllablesOf) }.filter { it.isNotEmpty() }
+    for ((i, it) in bit.withIndex()) {
+        val bS = lineStart(it)
+        if (i in take || bS == null || !WHOLE_ASIDE.matches(lineText(it))) continue
+        val want = between(clock, bS)
+        for (gs in groups) {
+            if (want < gs.first().at() - BLEND_JUMP || want > gs.last().till()) continue
+            val syls = relay(lineText(it), gs)?.map { y -> y.toJson() } ?: continue
+            if (!sung(syls, gs) || !fits(syls, bS, next(i)) || taken(syls)) continue
+            take[i] = Placed(syls.first().at(), syls.last().till(), syls)
+            held.add(syls.first().at() to syls.last().till())
+            break
+        }
+    }
+}
+
 /**
  * Lend a word-timed document's timings to a line-timed one's own lines.
  *
@@ -262,6 +319,7 @@ fun graftSyllables(base: JsonObject?, donor: JsonObject?): JsonObject? {
                          cut.map { it.toJson() })
     }
     for ((i, got) in regroup(a, b, bit, dit, settled)) take.putIfAbsent(i, got)
+    lendRest(bit, dit, settled, take)
     if (take.isEmpty()) return null
 
     val anchors = take.entries.mapNotNull { (i, p) ->

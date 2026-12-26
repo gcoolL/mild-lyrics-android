@@ -42,7 +42,7 @@ class Cards(v: View) : Pinned(v) {
      * clock, and wrapping every line of it on every frame is not free.
      */
     private fun rows(i: Int, fm: Face, width: Float): List<List<Stamped>> {
-        val key = listOf(System.identityHashCode(v.lines), v.lines.size,
+        val key = listOf(System.identityHashCode(v.lines), v.lines.size, v.periodic,
                          width.toInt(), v.lyricPx, v.align)
         if (key != shapeKey) { shapeKey = key; shapes.clear() }
         return shapes.getOrPut(i) { rowsOf(v.lines[i], fm, width) }
@@ -64,25 +64,53 @@ class Cards(v: View) : Pinned(v) {
         val fm = v.faceAt(v.lyricPx)
         val small = v.faceAt(v.lyricPx * 0.66f)
         val pad = fm.height() * 0.55f
-        val gap = fm.height() * 0.5f
+        val gap = fm.height() * 0.5f * v.lineSpacing
 
         val top = v.anchor()
         var y = top - v.scroll
         // A document with no clock is every card at rest rather than every
         // card dimmed as un-sung, which is what it used to be.
         val still = !v.synced
+        // Nearby lines shown: cards counted (ad-libs ride with their line) from
+        // the one the column is on, the stack's hard edge; all of them while
+        // the column is browsed (the desktop's Cards, 2026-12-13).
+        val band = v.focus
+        val here = v.focusIdx.takeIf {
+            band > 0 && v.synced && live.isNotEmpty() && v.browse < 0.5f && it in v.lines.indices }
+        val rank = IntArray(v.lines.size)
+        if (here != null) {
+            var r = -1
+            for ((k, ln) in v.lines.withIndex()) {
+                if (!(ln.background || ln.credits.isNotEmpty())) r++
+                rank[k] = max(0, r)
+            }
+        }
         for (i in v.lines.indices) {
-            if (!singable(i)) continue
             val ln = v.lines[i]
+            if (!singable(i)) {
+                val step = v.creditFace().height() * 1.4f
+                val ch = step * (creditRows(ln.credits, v.creditFace(), width).size + 1)
+                val at0 = pinCredits(v, y, ch, height)
+                if (at0 + ch > -gap && at0 < height + gap) drawCredits(c, v, ln, x0, at0 + step, width, "center")
+                mark(i, y, ch, x0, width, v.scroll)
+                y += ch + gap
+                continue
+            }
             val bg = ln.background
             val f = if (bg) small else fm
             val pull = if (bg) width * inset else 0f
             val cx = x0 + pull
             val cw = width - pull * 2
             val rws = rows(i, f, cw - pad * 2)
-            val h = rws.size * f.height() * 1.06f + pad * 2
-            val act = actOf(i, live)
-            if (y > -h - gap && y < height + gap) {
+            val h = blockH(ln, rws, f, cw - pad * 2) + pad * 2
+            var act = actOf(i, live)
+            var hush = 1f
+            if (here != null) {
+                val far = abs(rank[i] - rank[here])
+                if (far > band + 1) hush = 0f
+                else if (far == band + 1) { hush = 0.35f; act = 0f }
+            }
+            if (hush > 0f && y > -h - gap && y < height + gap) {
                 val dist = vfade(y + h / 2)
                 val lit = if (still) 1.0f else act
                 val fade = (0.38f + 0.62f * lit) * dist
@@ -90,12 +118,12 @@ class Cards(v: View) : Pinned(v) {
                     drawDots(c, ln, f, cx + pad, y + pad, cw - pad * 2, at,
                              act, fade * 0.9f)
                 } else {
-                    plate.color = (((14 + 16 * lit) * dist).toInt()
+                    plate.color = (((14 + 16 * lit) * dist * hush).toInt()
                         .coerceIn(0, 255) shl 24) or 0x00FFFFFF
                     c.drawRoundRect(RectF(cx, y, cx + cw, y + h),
                                     pad * 0.7f, pad * 0.7f, plate)
                     drawBlock(c, ln, rws, f, cx + pad, cw - pad * 2, y + pad,
-                              at, act, (if (still) 0.82f else 0.34f) * fade)
+                              at, act, (if (still) 0.82f else 0.34f) * fade * hush)
                 }
             }
             mark(i, y, h, cx, cw, v.scroll)

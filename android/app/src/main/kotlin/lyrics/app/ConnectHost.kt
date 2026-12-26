@@ -44,8 +44,19 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
         override var key: ByteArray?
             get() = prefs.getString("key", null)?.let { lyrics.connect.Code.read(it) }
             set(v) { prefs.edit().putString("key", v?.let { lyrics.connect.Code.of(it) }).apply() }
-        override val me: String = prefs.getString("me", null)
-            ?: lyrics.connect.Sealer.hex(lyrics.connect.Sealer.random(8)).also { prefs.edit().putString("me", it).apply() }
+        override val me: String = run {
+            // Android's id for this app on this phone: another one means these settings came from another phone.
+            val here = runCatching { android.provider.Settings.Secure.getString(context.contentResolver,
+                android.provider.Settings.Secure.ANDROID_ID) }.getOrNull().orEmpty()
+            val was = prefs.getString("here", null).orEmpty()
+            val had = prefs.getString("me", null)
+            lyrics.connect.ownId(had, was, here).also {
+                if (it != had || (here.isNotEmpty() && was != here)) prefs.edit().putString("me", it).apply {
+                    if (here.isNotEmpty()) putString("here", here)
+                    if (had != null && it != had) remove("name")      // named after this phone, not the one before
+                }.apply()
+            }
+        }
         override var name: String
             get() = prefs.getString("name", null) ?: android.os.Build.MODEL.take(40)
             set(v) { prefs.edit().putString("name", v).apply() }
@@ -66,11 +77,15 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
                 v.forEach { (k, nk) -> o.put(k, org.json.JSONObject().put("name", nk.first).put("kind", nk.second)) }
                 prefs.edit().putString("known", o.toString()).apply()
             }
+        override var old: List<ByteArray>
+            get() = prefs.getString("old", "").orEmpty().split(' ').mapNotNull { lyrics.connect.Code.read(it) }
+            set(v) { prefs.edit().putString("old", v.joinToString(" ") { lyrics.connect.Code.of(it) }).apply() }
     }
 
     private val files by lazy { LanServer(context) }
     private val served = HashMap<String, String>()          // song name -> its link, while this runs
     private var localByName: Map<String, Uri> = emptyMap()   // the queue's own files, by name (for serving)
+    private val covers = java.util.concurrent.ConcurrentHashMap<String, String>()   // a file's cover -> its link; "" while looked for, or without one
 
     private val hands = object : Hands {
         private fun ui(f: () -> Unit) { main.post { runCatching(f) } }
@@ -86,7 +101,9 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
         override fun toast(text: String) = ui { Toast.makeText(context, text, Toast.LENGTH_SHORT).show() }
         override fun playRows(rows: List<Row>, pos: Double, playing: Boolean) = ui {
             val tracks = rows.map { queue.trackForRow(it.title, it.artist, it.album, it.length, it.art, it.yt, it.url) }
-            queue.playList(tracks, 0, false, here = true)
+            // What the other device's autoplay had queued is autoplay's here too; the song playing is what it follows.
+            val auto = rows.zip(tracks).drop(1).filter { it.first.auto }.map { it.second.id }.toSet()
+            queue.playList(tracks, 0, false, here = true, auto = auto)
         }
     }
 
@@ -94,7 +111,8 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
         .readTimeout(0, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS).build()
 
-    val session = Session(keep, hands, http, "phone", broadcasts = ::broadcasts, serve = ::serve)
+    val session = Session(keep, hands, http, "phone", broadcasts = ::broadcasts, serve = ::serve,
+        asleep = { (android.os.SystemClock.elapsedRealtime() - android.os.SystemClock.uptimeMillis()) / 1000.0 })
 
     private var lock: android.net.wifi.WifiManager.MulticastLock? = null
 
@@ -109,19 +127,42 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
         var offered by androidx.compose.runtime.mutableStateOf<String?>(null)
     }
 
+    // Above `init`, which registers them: further down they were still null there.
+    private val screen = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context, i: android.content.Intent) = session.wake("screen on")
+    }
+    private var network: android.net.Network? = null
+    private val networks = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n: android.net.Network) {
+            val moved = network != null && network != n
+            network = n
+            covers.clear()                    // the links name this phone's address, another one from here
+            session.wake("network", moved)
+        }
+    }
+
     init {
         current = this
+        session.mayCloud = { Sends.server }
         session.restoreDetached(prefs.getBoolean("detached", false))
         session.onDetached = { on -> prefs.edit().putBoolean("detached", on).apply() }
-        session.listen { main.post { version++ } }
+        // The PC's track offsets, so a song tuned there is in time here too.
+        session.onOffsets = { d, offs -> Offsets.fromPc(context, d, offs) }
+        // The phone's media controls show the device that plays, and press its buttons.
+        ConnectControls.player.source = { session.playing() }
+        ConnectControls.player.send = { c, x -> session.command(c, x) }
+        session.listen { main.post { version++; showControls() } }
+        session.log = { android.util.Log.i("MildConnect", it) }
         nowPlaying.steer = object : NowPlaying.Steer {
-            override fun active() = session.playing() != null
+            override fun active() = playing() != null
             override fun toggle(): Boolean { session.command("toggle"); return true }
+            override fun play(on: Boolean): Boolean { session.command(if (on) "play" else "pause"); return true }
             override fun next(): Boolean { session.command("next"); return true }
             override fun previous(): Boolean { session.command("prev"); return true }
             override fun seek(to: Double): Boolean { session.command("seek", to); return true }
         }
         if (keep.on && keep.key != null) start()
+        watchWaking()
         // A song picked here while another device plays changes the song there, as Spotify Connect does.
         queue.elsewhere = { tracks ->
             val p = session.playing()
@@ -137,6 +178,22 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
                 true
             }
         }
+    }
+
+    /** The other device's song in the phone's media controls while one plays; gone when none does. Main thread. */
+    private fun showControls() {
+        ConnectControls.hold(context, session.playing() != null)
+        ConnectControls.player.changed()
+        toldAway(session.on && session.deviceList().any { it.online && !it.here })
+    }
+
+    /** What this phone plays is told while its screen is off or another app is in front, too: the lyrics screen's loop
+     *  runs on its frames, which stop then, and a paired device kept the song, place and volume from before. */
+    private fun toldAway(on: Boolean) {
+        val follow = Follow.get(context)
+        follow.sounding = if (on) ({ if (queue.playing == null) null else queue.isPlaying }) else null
+        follow.told = if (on) ::observe else null
+        follow.need(Follow.CONNECT, on)
     }
 
     // ------------------------------------------------------------ the volume keys
@@ -156,7 +213,7 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
      * device or it has not said its volume, so the phone's own keys work.
      */
     fun nudgeVolume(up: Boolean): Boolean {
-        val p = session.playing() ?: return false
+        val p = playing() ?: return false
         val now = android.os.SystemClock.uptimeMillis()
         val base = if (sentVol >= 0 && now - sentAt < 2500) sentVol else p.volume ?: return false
         val v = (Math.round((base + if (up) VOLUME_STEP else -VOLUME_STEP) * 100) / 100.0).coerceIn(0.0, 1.0)
@@ -196,10 +253,26 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
     val cloud get() = keep.cloud
     val name get() = keep.name
 
+    // ------------------------------------------------------------ asleep, and awake again
+    /** The app is on the screen again. */
+    fun opened() = session.wake("opened")
+
+    /** With the screen the lock screen's controls are seen, before the app is; the Wi-Fi is often back only a while after it. */
+    private fun watchWaking() {
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(context, screen,
+                android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_ON), androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+            context.getSystemService(android.net.ConnectivityManager::class.java)?.registerDefaultNetworkCallback(networks)
+        }.onFailure { android.util.Log.w("MildConnect", "waking is not watched", it) }
+    }
+
     fun close() {
         if (current === this) current = null
+        runCatching { context.unregisterReceiver(screen) }
+        runCatching { context.getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(networks) }
         queue.elsewhere = null
         nowPlaying.steer = null
+        toldAway(false)
         session.close()
         holdLock(false)
         runCatching { files.stop() }
@@ -236,6 +309,21 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
         return files.linkFor(uri)?.also { served[k] = it }
     }
 
+    /** The link to the cover at [art], for a file of this phone's own; "" till it is there, and for one without. */
+    private fun coverLink(art: String?): String {
+        if (art == null || !art.startsWith("content://")) return ""
+        covers.putIfAbsent(art, "")?.let { return it }
+        Thread({
+            runCatching {
+                val uri = Uri.parse(art)
+                // Every album has an address, with a picture or without.
+                if (context.contentResolver.openInputStream(uri)?.use { it.read() >= 0 } == true)
+                    files.linkFor(uri, mime = "image/jpeg")?.let { covers.replace(art, "", it) }
+            }
+        }, "mild-cover").apply { isDaemon = true }.start()
+        return ""
+    }
+
     // ------------------------------------------------------------ the poll (main thread)
     /**
      * What the built-in player is doing, for the session; [held] is what the screen shows
@@ -265,43 +353,64 @@ class ConnectHost(private val context: Context, private val queue: Queue, privat
         session.update(Now(
             row = row, key = reading!!.tid ?: songKey(t.title, t.artist),
             // Only a player that moves: one stalled under a "Playing" session claimed the playing back.
-            playing = reading?.status == "Playing" && queue.isPlaying, pos = queue.position(), length = queue.duration(),
-            volume = queue.volume.toDouble(), upNext = next.map(::rowOf),
+            playing = reading.status == "Playing" && queue.isPlaying,
+            // The place the screen has, the player's own (Station.live): the session's copy runs ahead of
+            // the sound by its start-up after every seek.
+            pos = reading.pos + if (reading.status == "Playing") (System.nanoTime() / 1e9 - reading.at).coerceIn(0.0, 1.0) else 0.0,
+            length = queue.duration(),
+            volume = queue.volume.toDouble(), upNext = next.map { rowOf(it).copy(auto = queue.isAuto(it.id)) },
             queueKey = "${queue.version}:${next.size}:${next.firstOrNull()?.id}",
+            cover = coverLink(queue.artOf(t)),
             lyricsKey = if (doc != null) "${held.tid}:${System.identityHashCode(doc)}" else "",
             ttml = doc?.let { d -> { lyrics.document.render(lyrics.document.toBody(d), "ttml", background = true) } },
             lyricsSource = held?.from.orEmpty(),
             lyricsMeta = held?.body?.let { b -> {
-                kotlinx.serialization.json.JsonObject(lyrics.document.payload(b).filter { (k, v) ->
-                    k != "Content" && k != "Lines" && v.toString().length <= 4000 })
+                val own = lyrics.document.payload(b).filter { (k, v) ->
+                    k != "Content" && k != "Lines" && v.toString().length <= 4000 }
+                // The other end keeps Spicy Lyrics' terms too (no saving, no export), as the desktop's doc_meta says.
+                kotlinx.serialization.json.JsonObject(
+                    if (lyrics.sources.spicyMade(b)) own + ("_spicy" to kotlinx.serialization.json.JsonPrimitive(true)) else own)
             } },
         ))
     }
 
-    /** The other device that plays, as a reading the screen follows; null when none does. */
     /** The id the screen knows the other device's song by: its Spotify id where it sent one (the very version). */
     private fun tidOf(p: Playing) = p.spotify.ifEmpty { songKey(p.title, p.artist) }
 
-    fun reading(): Reading? {
-        val p = session.playing() ?: return null
+    /** None while its link is still looked for there: the name and cover show at once, the lyrics load once, under the final id. */
+    private fun shownTid(p: Playing) = if (p.loading) null else tidOf(p)
+
+    /** The same, for a song of its queue. */
+    fun tidOf(r: Row) = r.sp.ifEmpty { songKey(r.title, r.artist) }
+
+    private val rules = lyrics.connect.Following()
+    @Volatile private var following = false
+
+    /** The other device's song, where that is what the screen should follow rather than [here], this phone's own players. */
+    fun reading(here: Reading?): Reading? {
+        val p = session.playing()
+        following = rules.follows(p, here = here != null, playing = here?.status == "Playing",
+                                  picked = nowPlaying.pinned.takeIf { it.isNotEmpty() && it == here?.who }.orEmpty(), sent = session.sentLately)
+        if (p == null || !following) return null
         return Reading(
-            tid = tidOf(p), status = if (p.playing) "Playing" else "Paused",
+            tid = shownTid(p), status = if (p.playing) "Playing" else "Paused",
             pos = p.position(), at = System.nanoTime() / 1e9, volume = p.volume,
             who = "Mild Lyrics on ${p.device}", source = "connect",
             meta = Meta(title = p.title, artist = p.artist, album = p.album, art = p.art, length = p.length),
         )
     }
 
-    fun playing(): Playing? = session.playing()
+    /** The device that plays, while the screen follows it: its queue is shown, and the buttons and volume keys are its. */
+    fun playing(): Playing? = session.playing()?.takeIf { following }
 
     /** The playing device's lyrics for [tid], once, into [lyrics] (they win over a fetch here). */
     private var pushedKey = ""
     fun pushLyrics(tid: String?, lyrics: Lyrics, fold: Boolean) {
-        val p = session.playing() ?: return
+        val p = playing() ?: return
         val got = session.lyrics ?: return
         // Only lyrics sent for the song the device says it plays, filed under that song: never under
         // whatever the screen followed a moment ago.
-        if (tid == null || got.first != p.key || got.second.isEmpty() || tid != tidOf(p)) return
+        if (tid == null || got.first != p.key || got.second.isEmpty() || tid != shownTid(p)) return
         val meta = session.lyricsMeta
         val k = "$tid:${got.first}:${got.second.length}:${got.second.hashCode()}:${meta.hashCode()}"
         if (k == pushedKey) return

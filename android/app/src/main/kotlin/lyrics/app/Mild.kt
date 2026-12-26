@@ -6,6 +6,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,6 +25,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -275,6 +279,8 @@ object Icons {
         "M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z")
     val ban = lucide("ban", circle(12f, 12f, 10f), "m4.9 4.9 14.2 14.2")
     val flag = lucide("flag", "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z", "M4 22v-7")
+    val cloudOff = lucide("cloudOff", "m2 2 20 20", "M5.78 5.78A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.31-.19",
+                          "M21.53 16.5A4.5 4.5 0 0 0 17.5 10h-1.79A7.01 7.01 0 0 0 10 5.07")
     val check = lucide("check", "M20 6 9 17l-5-5")
 }
 
@@ -287,7 +293,9 @@ fun Glyph(icon: ImageVector, size: Dp, tint: Color, modifier: Modifier = Modifie
 /** The page's big title: 26 / 900. */
 @Composable
 fun PageTitle(text: String, modifier: Modifier = Modifier) =
-    Text(text, color = Mild.t, fontSize = 26.sp, fontWeight = FontWeight.Black, lineHeight = 34.sp,
+    // On its side the rail beside the page already says which it is, and the row is worth a song.
+    if (sideways()) Spacer(modifier.height(10.dp))
+    else Text(text, color = Mild.t, fontSize = 26.sp, fontWeight = FontWeight.Black, lineHeight = 34.sp,
          modifier = modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp))
 
 /** A shelf's title: 22 / 900. */
@@ -376,8 +384,8 @@ fun SmallButton(text: String, primary: Boolean = false, enabled: Boolean = true,
 /** A 40-high text button, for the onboarding's foot and the empty states. */
 @Composable
 fun BigButton(text: String, primary: Boolean = false, ink: Color = Mild.t, onInk: Color = Mild.on,
-              onClick: () -> Unit) {
-    Box(Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(9.dp))
+              modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(9.dp))
         .background(if (primary) ink else Color.Transparent)
         .clickable(onClick = onClick).padding(horizontal = if (primary) 16.dp else 14.dp)
         .semantics { role = Role.Button }, contentAlignment = Alignment.Center) {
@@ -388,9 +396,9 @@ fun BigButton(text: String, primary: Boolean = false, ink: Color = Mild.t, onInk
 /** A round icon button, 40 by default. */
 @Composable
 fun RoundIcon(icon: ImageVector, label: String, size: Dp = 40.dp, glyph: Dp = 20.dp, tint: Color = Mild.t,
-              bg: Color = Color.Transparent, enabled: Boolean = true, onClick: () -> Unit) {
-    Box(Modifier.size(size).clip(CircleShape).background(bg)
-        .clickable(enabled = enabled, onClick = onClick)
+              bg: Color = Color.Transparent, enabled: Boolean = true, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(modifier.size(size).clip(CircleShape).background(bg)
+        .clickable(null, if (isTv()) TvRingRound else androidx.compose.foundation.LocalIndication.current, enabled = enabled, onClick = onClick)
         .semantics { role = Role.Button; contentDescription = label },
         contentAlignment = Alignment.Center) {
         Glyph(icon, glyph, tint.copy(alpha = tint.alpha * if (enabled) 1f else 0.35f))
@@ -482,9 +490,13 @@ fun Hairline(fraction: Float, modifier: Modifier, track: Color, fill: Color, hei
     }
 }
 
-/** A slim slider: the scrub bar's track with a round knob, instead of Material's thick one. */
+/**
+ * A slim slider: the scrub bar's track with a round knob, instead of Material's thick one. [rest]: where
+ * it does nothing, when that is not its left end; the track is filled from there.
+ */
 @Composable
-fun MildSlider(value: Float, range: ClosedFloatingPointRange<Float>, label: String, onChange: (Float) -> Unit, onDone: () -> Unit) {
+fun MildSlider(value: Float, range: ClosedFloatingPointRange<Float>, label: String, onChange: (Float) -> Unit, onDone: () -> Unit,
+               rest: Float = range.start) {
     var widthPx by remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
     val span = (range.endInclusive - range.start).takeIf { it > 0f } ?: 1f
     val frac = ((value - range.start) / span).coerceIn(0f, 1f)
@@ -496,11 +508,22 @@ fun MildSlider(value: Float, range: ClosedFloatingPointRange<Float>, label: Stri
         .pointerInput(range) {
             detectHorizontalDragGestures(onDragEnd = onDone, onDragCancel = onDone) { ch, _ -> ch.consume(); onChange(at(ch.position.x)) }
         }
+        // A twentieth of the way a press on a remote.
+        .tvKeys { ev ->
+            val by = when (ev.key) {
+                androidx.compose.ui.input.key.Key.DirectionLeft -> -span / 20
+                androidx.compose.ui.input.key.Key.DirectionRight -> span / 20
+                else -> return@tvKeys false
+            }
+            onChange((value + by).coerceIn(range.start, range.endInclusive)); onDone()
+            true
+        }
         .semantics { contentDescription = label; stateDescription = "%.2f".format(value) }) {
         Canvas(Modifier.matchParentSize()) {
             val y = size.height / 2; val r = 10.dp.toPx(); val x = r + (size.width - 2 * r) * frac
             drawLine(ink.copy(alpha = 0.16f), Offset(r, y), Offset(size.width - r, y), 4.dp.toPx(), StrokeCap.Round)
-            drawLine(ink, Offset(r, y), Offset(x, y), 4.dp.toPx(), StrokeCap.Round)
+            val x0 = r + (size.width - 2 * r) * ((rest - range.start) / span).coerceIn(0f, 1f)
+            drawLine(ink, Offset(x0, y), Offset(x, y), 4.dp.toPx(), StrokeCap.Round)
             drawCircle(ink, r, Offset(x, y))
         }
     }
@@ -545,20 +568,71 @@ fun FadingGrid(columns: androidx.compose.foundation.lazy.grid.GridCells, modifie
  */
 @Composable
 fun MildDialog(title: String, confirm: String, onConfirm: () -> Unit, onDismiss: () -> Unit, enabled: Boolean = true,
-               note: String? = null, buttons: Boolean = true, content: @Composable ColumnScope.() -> Unit = {}) {
+               note: String? = null, buttons: Boolean = true, cancel: String = "Cancel", foot: (@Composable () -> Unit)? = null,
+               content: @Composable ColumnScope.() -> Unit = {}) {
+    if (sideways()) return LowDialog(title, confirm, onConfirm, onDismiss, enabled, note, buttons, cancel, foot, content)
+    // Clear of the screen's ends, however long the text in it.
+    val tallest = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp - 72).coerceAtLeast(200).dp
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Mild.sheet)
+        Column(Modifier.fillMaxWidth().heightIn(max = tallest).clip(RoundedCornerShape(18.dp)).background(Mild.sheet)
             .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 16.dp)) {
             Text(title, color = Mild.t, fontSize = 20.sp, fontWeight = FontWeight.Black)
             if (note != null) Text(note, color = Mild.t(0.6f), fontSize = 14.sp, lineHeight = 19.sp, modifier = Modifier.padding(top = 6.dp))
-            Column(Modifier.padding(top = 14.dp)) { content() }
+            // What doesn't fit scrolls, and the buttons stay.
+            Column(Modifier.weight(1f, fill = false).padding(top = 14.dp).verticalScroll(rememberScrollState())) { content() }
+            foot?.invoke()
             // A list to pick from (Devices) has nothing to confirm: a tap outside closes it.
+            // Nothing to call off where there is only something to read or to set: one button ([cancel] empty).
             if (buttons) Row(Modifier.fillMaxWidth().padding(top = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                SmallButton("Cancel", onClick = onDismiss)
+                if (cancel.isNotEmpty()) SmallButton(cancel, onClick = onDismiss)
                 SmallButton(confirm, primary = true, enabled = enabled, onClick = onConfirm)
             }
         }
     }
+}
+
+/** The chosen one of a row of chips, kept in sight. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+fun Modifier.inSight(on: Boolean): Modifier {
+    val at = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
+    androidx.compose.runtime.LaunchedEffect(on) { if (on) at.bringIntoView() }
+    return bringIntoViewRequester(at)
+}
+
+/**
+ * The same dialog on a phone on its side, where the keyboard leaves some
+ * 120 dp: it stands over the keyboard with its buttons beside the title, and
+ * the rest scrolls to the field being typed in.
+ */
+@Composable
+private fun LowDialog(title: String, confirm: String, onConfirm: () -> Unit, onDismiss: () -> Unit, enabled: Boolean,
+                      note: String?, buttons: Boolean, cancel: String, foot: (@Composable () -> Unit)?, content: @Composable ColumnScope.() -> Unit) {
+    val still = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val scroll = rememberScrollState()
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) { TvWindow {
+        Box(Modifier.fillMaxSize().noFocus().clickable(still, null, onClick = onDismiss).imePadding().padding(vertical = 4.dp),
+            contentAlignment = Alignment.Center) {
+            Column(Modifier.widthIn(max = 460.dp).fillMaxWidth().tvScroll(scroll).clip(RoundedCornerShape(18.dp)).background(Mild.sheet)
+                .noFocus().clickable(still, null) {}.padding(start = 20.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, color = Mild.t, fontSize = 18.sp, fontWeight = FontWeight.Black, maxLines = 1,
+                         overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (buttons) {
+                        if (cancel.isNotEmpty()) SmallButton(cancel, onClick = onDismiss)
+                        SmallButton(confirm, primary = true, enabled = enabled, onClick = onConfirm)
+                    }
+                }
+                Column(Modifier.weight(1f, fill = false).padding(top = 4.dp, end = 8.dp).verticalScroll(scroll)) {
+                    if (note != null) Text(note, color = Mild.t(0.6f), fontSize = 14.sp, lineHeight = 19.sp, modifier = Modifier.padding(bottom = 10.dp))
+                    content()
+                }
+                foot?.invoke()
+            }
+        }
+    } }
 }
 
 /** The app's text box: the search field's look, with its label inside until something is typed. */
@@ -567,17 +641,18 @@ fun MildField(value: String, onChange: (String) -> Unit, hint: String, modifier:
               onDone: (() -> Unit)? = null, autoFocus: Boolean = false) {
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     if (autoFocus) androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
-    Box(modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(11.dp)).background(Mild.t(0.08f))
+    val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    Box(modifier.fillMaxWidth().heightIn(min = 48.dp).tvRing(source).clip(RoundedCornerShape(11.dp)).background(Mild.t(0.08f))
         .border(1.dp, Mild.t(0.14f), RoundedCornerShape(11.dp)).padding(horizontal = 14.dp),
         contentAlignment = Alignment.CenterStart) {
         if (value.isEmpty()) Text(hint, color = Mild.t(0.42f), fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        androidx.compose.foundation.text.BasicTextField(value, onChange, singleLine = true,
+        androidx.compose.foundation.text.BasicTextField(value, onChange, singleLine = true, interactionSource = source,
             cursorBrush = SolidColor(Mild.PINK),
             textStyle = androidx.compose.ui.text.TextStyle(color = Mild.t, fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
                 imeAction = if (onDone != null) androidx.compose.ui.text.input.ImeAction.Done else androidx.compose.ui.text.input.ImeAction.Default),
             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { onDone?.invoke() }),
-            modifier = Modifier.fillMaxWidth().then(if (autoFocus) Modifier.focusRequester(focus) else Modifier))
+            modifier = Modifier.fillMaxWidth().tvField().then(if (autoFocus) Modifier.focusRequester(focus) else Modifier))
     }
 }
 

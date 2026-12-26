@@ -1,10 +1,14 @@
 package lyrics.app
 
+import lyrics.document.writeWhole
 import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import lyrics.player.ListSong
+import lyrics.player.Lists
+import lyrics.player.OwnList
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -13,18 +17,18 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
- * Playlists brought in from elsewhere and the whole-app backup -- the
- * desktop's `library_io.py`. M3U (#EXTINF "Artist - Title", or file names
- * matched to the phone's songs) and CSV (Exportify's and TuneMyMusic's
- * headers) become playlists here, played from the phone where it has a song
- * and streamed where it does not.
+ * The reader's own playlists, made here or brought in from a file -- the
+ * desktop's `library.py` and `library_io.py`. M3U (#EXTINF "Artist - Title",
+ * or file names matched to the phone's songs) and CSV (Exportify's and
+ * TuneMyMusic's headers). Played from the phone where it has a song and
+ * streamed where it does not.
  */
-object Imported {
-    class Playlist(val name: String, val songs: List<Queue.Named>)
-
+object Mine {
     private var file: File? = null
-    var lists by mutableStateOf<List<Playlist>>(emptyList())
+    var lists by mutableStateOf<List<OwnList>>(emptyList())
         private set
+
+    private fun newId() = java.util.UUID.randomUUID().toString().replace("-", "").take(12)
 
     fun load(ctx: Context) {
         if (file != null) return
@@ -33,26 +37,74 @@ object Imported {
             val a = JSONArray(file!!.readText())
             (0 until a.length()).map { a.getJSONObject(it) }.map { o ->
                 val s = o.getJSONArray("songs")
-                Playlist(o.getString("name"), (0 until s.length()).map { s.getJSONObject(it) }.map {
-                    Queue.Named(it.optString("title"), it.optString("artist"), it.optString("album"), it.optDouble("length", 0.0))
-                })
+                // Those imported before 1.0.02 had no id.
+                OwnList(o.optString("id").ifEmpty { newId() }, o.getString("name"), o.optLong("created"),
+                        (0 until s.length()).map { s.getJSONObject(it) }.map {
+                            ListSong(it.optString("title"), it.optString("artist"), it.optString("album"), it.optDouble("length", 0.0),
+                                     it.optString("art"), it.optString("stream"))
+                        })
             }
         }.getOrDefault(emptyList())
     }
 
-    private fun save() = runCatching {
+    private fun save(new: List<OwnList>) {
+        lists = new
         val a = JSONArray()
-        for (p in lists) a.put(JSONObject().put("name", p.name).put("songs", JSONArray().apply {
-            for (n in p.songs) put(JSONObject().put("title", n.title).put("artist", n.artist).put("album", n.album).put("length", n.length))
+        for (p in new) a.put(JSONObject().put("id", p.id).put("name", p.name).put("created", p.created).put("songs", JSONArray().apply {
+            for (n in p.songs) put(JSONObject().put("title", n.title).put("artist", n.artist).put("album", n.album).put("length", n.length).apply {
+                if (n.art.isNotEmpty()) put("art", n.art)
+                if (n.stream.isNotEmpty()) put("stream", n.stream)
+            })
         }))
-        file?.writeText(a.toString())
+        val to = file ?: return
+        // Beside it and then over it: a write cut short leaves the playlists as they were.
+        runCatching { File(to.path + ".tmp").apply { writeText(a.toString()) }.renameTo(to) }
     }
 
-    fun drop(p: Playlist) { lists = lists.filter { it !== p }; save() }
-    fun putBack(p: Playlist, at: Int) { lists = lists.toMutableList().apply { add(at.coerceIn(0, size), p) }; save() }
+    fun of(id: String): OwnList? = lists.firstOrNull { it.id == id }
+
+    fun create(name: String, songs: List<ListSong> = emptyList()): OwnList {
+        val p = OwnList(newId(), name.trim().ifEmpty { "My playlist" }, System.currentTimeMillis(), songs)
+        save(listOf(p) + lists)
+        return p
+    }
+    fun rename(id: String, name: String) = save(Lists.rename(lists, id, name))
+    /** How many of [songs] were not in it yet, and now are. */
+    fun add(id: String, songs: List<ListSong>): Int = Lists.add(lists, id, songs).let { (new, n) -> if (n > 0) save(new); n }
+    fun put(id: String, songs: List<ListSong>) = save(Lists.put(lists, id, songs))
+    fun move(id: String, from: Int, to: Int) { of(id)?.let { put(id, Lists.move(it.songs, from, to)) } }
+
+    /** Covers looked up since, by a song's key: into every playlist that has it without one. */
+    fun covers(found: Map<String, String>) {
+        if (lists.none { p -> p.songs.any { it.art.isEmpty() && it.key in found } }) return
+        save(lists.map { p -> p.with(songs = p.songs.map { s -> found[s.key]?.takeIf { s.art.isEmpty() }?.let { s.copy(art = it) } ?: s }) })
+    }
+
+    /** A song's file goes by other names now: so do the playlists' rows of it. */
+    fun renamed(key: String, title: String, artist: String, album: String) {
+        if (title.isEmpty() || lists.none { p -> p.songs.any { it.key == key } }) return
+        save(lists.map { p -> p.with(songs = p.songs.map { if (it.key == key) it.copy(title = title, artist = artist, album = album) else it }) })
+    }
+
+    /** Out of a playlist, with a way back. */
+    fun remove(id: String, song: ListSong) {
+        val p = of(id) ?: return
+        val at = p.songs.indexOfFirst { it.row == song.row }.takeIf { it >= 0 } ?: return
+        put(id, p.songs.filterIndexed { i, _ -> i != at })
+        Undo.offer("Removed “${song.title}”") {
+            of(id)?.let { now -> put(id, now.songs.toMutableList().apply { add(at.coerceAtMost(size), song) }) }
+        }
+    }
+
+    fun delete(id: String) {
+        val at = lists.indexOfFirst { it.id == id }.takeIf { it >= 0 } ?: return
+        val gone = lists[at]
+        save(lists.filterIndexed { i, _ -> i != at })
+        Undo.offer("Deleted “${gone.name}”") { save(lists.toMutableList().apply { add(at.coerceIn(0, size), gone) }) }
+    }
 
     /** Read a playlist file; its name, songs found, or why not. */
-    fun import(ctx: Context, uri: Uri, tracks: List<lyrics.player.Track>): Result<Playlist> = runCatching {
+    fun import(ctx: Context, uri: Uri, tracks: List<lyrics.player.Track>): Result<OwnList> = runCatching {
         load(ctx)
         val text = ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() }.removePrefix("﻿")
         val name0 = runCatching {
@@ -63,15 +115,12 @@ object Imported {
         val songs = if (text.trimStart().startsWith("#EXTM3U") || name0.endsWith(".m3u") || text.lines().any { it.startsWith("#EXTINF") })
             m3u(text, tracks) else csv(text)
         require(songs.isNotEmpty()) { "no songs in it" }
-        val p = Playlist(name0, songs)
-        lists = listOf(p) + lists.filter { it.name != name0 }
-        save()
-        p
+        create(name0, songs)
     }
 
-    private fun m3u(text: String, tracks: List<lyrics.player.Track>): List<Queue.Named> {
-        val out = mutableListOf<Queue.Named>()
-        var pending: Queue.Named? = null
+    private fun m3u(text: String, tracks: List<lyrics.player.Track>): List<ListSong> {
+        val out = mutableListOf<ListSong>()
+        var pending: ListSong? = null
         val byFile = tracks.associateBy { it.uri.substringAfterLast('/').substringBeforeLast('.').lowercase() }
         for (raw in text.lines()) {
             val line = raw.trim()
@@ -79,17 +128,17 @@ object Imported {
                 val info = line.substringAfter(':')
                 val secs = info.substringBefore(',').trim().toDoubleOrNull() ?: 0.0
                 val said = info.substringAfter(',', "").trim()
-                pending = if (" - " in said) said.split(" - ", limit = 2).let { Queue.Named(it[1].trim(), it[0].trim(), "", secs.coerceAtLeast(0.0)) }
-                          else if (said.isNotEmpty()) Queue.Named(said, "", "", secs.coerceAtLeast(0.0)) else null
+                pending = if (" - " in said) said.split(" - ", limit = 2).let { ListSong(it[1].trim(), it[0].trim(), "", secs.coerceAtLeast(0.0)) }
+                          else if (said.isNotEmpty()) ListSong(said, "", "", secs.coerceAtLeast(0.0)) else null
             } else if (line.isNotEmpty() && !line.startsWith("#")) {
                 val p = pending
                 if (p != null) out.add(p)
                 else {
                     val base = line.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
                     val t = byFile[base.lowercase()]
-                    out.add(if (t != null) Queue.Named(t.title, t.artist, t.album, t.length)
-                            else if (" - " in base) base.split(" - ", limit = 2).let { Queue.Named(it[1].trim(), it[0].trim()) }
-                            else Queue.Named(base, ""))
+                    out.add(if (t != null) ListSong(t.title, t.artist, t.album, t.length)
+                            else if (" - " in base) base.split(" - ", limit = 2).let { ListSong(it[1].trim(), it[0].trim()) }
+                            else ListSong(base, ""))
                 }
                 pending = null
             }
@@ -98,7 +147,7 @@ object Imported {
     }
 
     /** CSV with a header naming the track and artist columns (Exportify, TuneMyMusic, and the like). */
-    private fun csv(text: String): List<Queue.Named> {
+    private fun csv(text: String): List<ListSong> {
         val rows = parseCsv(text)
         if (rows.size < 2) return emptyList()
         val head = rows[0].map { it.trim().lowercase() }
@@ -109,7 +158,7 @@ object Imported {
         if (ti < 0) return emptyList()
         return rows.drop(1).mapNotNull { r ->
             val t = r.getOrNull(ti)?.trim().orEmpty()
-            if (t.isEmpty()) null else Queue.Named(t, r.getOrNull(ai)?.split(';', ',')?.firstOrNull()?.trim().orEmpty(),
+            if (t.isEmpty()) null else ListSong(t, r.getOrNull(ai)?.split(';', ',')?.firstOrNull()?.trim().orEmpty(),
                 r.getOrNull(al)?.trim().orEmpty(),
                 r.getOrNull(du)?.trim()?.toDoubleOrNull()?.let { if (it > 10_000) it / 1000 else it } ?: 0.0)
         }
@@ -143,9 +192,9 @@ object Imported {
  * tokens left out. A restore keeps a copy of what it replaces first.
  */
 object WholeBackup {
-    private val FILES = listOf("heard.json", "plays.json", "playlists.json", "radio-favourites.json", "games.json",
+    private val FILES = listOf("heard.json", "plays.json", "playlists.json", "smart-playlists.json", "skips.json", "radio-favourites.json", "games.json",
                                "earlier-queues.json", "identified.json")
-    private val PREFS = listOf("mild-likes", "mild-likes-names", "mild-offsets", "mild-roman", "mild-aliases", "mild-searches")
+    private val PREFS = listOf("mild-likes", "mild-likes-names", "mild-offsets", "mild-roman", "mild-aliases", "mild-searches", "mild-lyric-picks")
     private val SECRET = Regex("token|secret|refresh|sp_dc|session|password|key$", RegexOption.IGNORE_CASE)
 
     fun write(ctx: Context, set: lyrics.viewer.Settings, out: java.io.OutputStream) {
@@ -180,7 +229,7 @@ object WholeBackup {
                     e.name == "settings.json" -> { restore(set, bytes.decodeToString()); n++ }
                     e.name.startsWith("files/") -> {
                         val name = e.name.removePrefix("files/")
-                        if (name in FILES) { File(ctx.filesDir, name).writeBytes(bytes); n++ }
+                        if (name in FILES) { File(ctx.filesDir, name).writeWhole(bytes); n++ }
                     }
                     e.name.startsWith("prefs/") -> {
                         val name = e.name.removePrefix("prefs/").removeSuffix(".json")

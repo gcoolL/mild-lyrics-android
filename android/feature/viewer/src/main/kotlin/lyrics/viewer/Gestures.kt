@@ -6,12 +6,14 @@ import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
@@ -60,6 +62,11 @@ fun Modifier.scrubbable(
  * at RELEASE in pixels a second. [onDown] runs as a finger lands and says
  * whether it caught something still moving; a touch that only stops a fling
  * is not also a tap or a long press, as on any Android list.
+ *
+ * [onTap] runs as the finger lifts, not once it is sure that no second tap
+ * follows: held back that long (0.3 s) every tapped line felt slow to answer.
+ * A second one beside it in that time is [onDoubleTap], whose caller takes
+ * back what the first did.
  */
 fun Modifier.lyricGestures(
     key: Any? = Unit,
@@ -75,9 +82,17 @@ fun Modifier.lyricGestures(
     val slop = viewConfiguration.touchSlop
     val longPress = viewConfiguration.longPressTimeoutMillis
     val doubleTap = viewConfiguration.doubleTapTimeoutMillis
+    // Beside it: two lines tapped one after the other are two taps.
+    val beside = 48.dp.toPx()
+    var tapAt = -1L
+    var tapped = Offset.Zero
 
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
+        val again = tapAt >= 0 && down.uptimeMillis - tapAt <= doubleTap && (down.position - tapped).getDistance() <= beside
+        tapAt = -1L
+        // The rest of this finger is nobody's.
+        if (again) { onDoubleTap(); return@awaitEachGesture }
         val caught = onDown()
         val tracker = VelocityTracker()
         tracker.addPosition(down.uptimeMillis, down.position)
@@ -87,7 +102,7 @@ fun Modifier.lyricGestures(
         var pinching = false
         var pinchSize = 0f
         var fired = false          // a long press already went out
-        var cancelled = false
+        var upAt = down.uptimeMillis
 
         // The long press is a RACE against the first movement, which is why
         // the whole loop sits inside a timeout that is dropped the moment the
@@ -109,6 +124,7 @@ fun Modifier.lyricGestures(
             val alive = event.changes.filter { it.pressed }
             if (alive.isEmpty() || event.changes.any { it.changedToUp() && alive.isEmpty() }) {
                 waiting = false
+                upAt = event.changes.maxOf { it.uptimeMillis }
                 continue
             }
             if (alive.size >= 2) {
@@ -150,13 +166,9 @@ fun Modifier.lyricGestures(
         }
         if (caught) return@awaitEachGesture
 
-        // Neither a drag nor a press: a tap, unless a second one lands before
-        // the double-tap window runs out.
-        val again = withTimeoutOrNull(doubleTap) {
-            // The up of THIS tap has already gone by; what is waited for is
-            // the next finger down.
-            awaitFirstDown(requireUnconsumed = false)
-        }
-        if (again != null) onDoubleTap() else onTap(down.position.x, down.position.y)
+        // Neither a drag nor a press: a tap.
+        tapAt = upAt
+        tapped = down.position
+        onTap(down.position.x, down.position.y)
     }
 }

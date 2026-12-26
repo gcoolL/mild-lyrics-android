@@ -21,7 +21,10 @@ import java.io.File
 object ArtistArt {
     private const val KEEP_MS = 30 * 86_400_000L
     private const val KEEP_MISS_MS = 3 * 86_400_000L
-    private const val FILE = "artist-art.json"
+    // "artist-art.json" was chosen by the name alone.
+    private const val FILE = "artist-art-2.json"
+    /** Titles by an artist on this phone. */
+    @Volatile var songs: (String) -> List<String> = { emptyList() }
 
     private class Got(val url: String, val at: Long)
 
@@ -66,23 +69,15 @@ object ArtistArt {
         synchronized(this) { all(ctx)[key] }?.takeIf { fresh(it) }?.let { return it.url }
         return lane.withLock {
             synchronized(this) { all(ctx)[key] }?.takeIf { fresh(it) }?.let { return@withLock it.url }
-            val found = withContext(Dispatchers.IO) {
-                runCatching { Catalogue.findArtist(name) }.getOrElse { return@withContext null }
-            }
-            // Offline or no answer: keep what there was, and ask another time.
-            if (found == null && !online(ctx)) return@withLock peek(ctx, name).orEmpty()
-            val url = found?.takeIf { lyrics.player.Autoplay.norm(it.name) == lyrics.player.Autoplay.norm(name) }?.art.orEmpty()
+            // Known by songs of theirs, not by the name: two artists may share one.
+            val url = withContext(Dispatchers.IO) { Catalogue.portrait(name, songs(name)) }
+                // Offline or no answer: keep what there was, and ask another time.
+                ?: return@withLock peek(ctx, name).orEmpty()
             val snapshot = synchronized(this) { all(ctx).also { it[key] = Got(url, System.currentTimeMillis()) }.toMap() }
             withContext(Dispatchers.IO) { save(ctx, snapshot) }
             url
         }
     }
-
-    private fun online(ctx: Context): Boolean = runCatching {
-        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
-        cm.getNetworkCapabilities(cm.activeNetwork)
-            ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-    }.getOrDefault(true)
 }
 
 /** [name]'s picture for a row or a page head: what is kept at once, the catalogue's once it answers; "" until then. */

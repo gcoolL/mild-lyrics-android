@@ -25,6 +25,8 @@ data class Track(
     val trackNo: Int,
     /** Which disc of a set it is on (0 when the file does not say). */
     val disc: Int = 0,
+    /** Where its file is, or "" for a song that is no file here. */
+    val path: String = "",
 ) {
     /** Where it comes on its album: disc by disc, then by number. */
     val place: Int get() = disc.coerceAtLeast(1) * 1000 + trackNo
@@ -53,6 +55,7 @@ class Library(private val context: Context) {
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.YEAR,
             MediaStore.Audio.Media.TRACK,
+            @Suppress("DEPRECATION") MediaStore.Audio.Media.DATA,
         )
         val out = mutableListOf<Track>()
         // IS_MUSIC keeps ringtones, notifications and podcasts out of a
@@ -84,6 +87,7 @@ class Library(private val context: Context) {
                 val du = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                 val yr = c.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
                 val tn = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
+                @Suppress("DEPRECATION") val pa = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
                 while (c.moveToNext()) {
                     val rowId = c.getLong(id)
                     out.add(Track(
@@ -99,11 +103,12 @@ class Library(private val context: Context) {
                         // The store packs a disc number into the thousands.
                         trackNo = c.getInt(tn) % 1000,
                         disc = c.getInt(tn) / 1000,
+                        path = c.getString(pa) ?: "",
                     ))
                 }
             }
         }
-        return out
+        return Beside.named(context, out)
     }
 
     /** Where the cover for an album lives. */

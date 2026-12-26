@@ -4,6 +4,7 @@ import lyrics.document.Doc
 import lyrics.document.isHead
 import lyrics.document.isTail
 import lyrics.document.peel
+import lyrics.document.scriptOf
 import lyrics.document.trim
 import lyrics.document.wordsIn
 import java.util.Locale
@@ -38,9 +39,17 @@ data class Edit(val doc: Doc, val said: String)
 /** Run [op] on a working copy of [doc]; null when it changed nothing. */
 fun edit(doc: Doc, op: (WDoc) -> String?): Edit? {
     val w = doc.working()
+    // A line's reading that only spaces or capitalises its syllables' goes when the words change: it can't be typed
+    // over here, and the player reads the new words by itself.
+    val spelt = w.lines.flatMap { it.groups() }.filter { it.roman.isNotEmpty() && bareWord(it.roman) == bareWord(it.spelt()) }
+        .map { Triple(it, it.roman, bareWord(it.text())) }
     val said = op(w) ?: return null
+    for ((g, roman, words) in spelt) if (g.roman == roman && bareWord(g.text()) != words) g.roman = ""
     return Edit(w.frozen(), said)
 }
+
+/** The syllables' readings run together, the text of one without. */
+private fun WGroup.spelt() = syls.joinToString("") { it.roman.ifBlank { it.text } }
 
 object Ops {
 
@@ -71,7 +80,7 @@ object Ops {
         if (s.timed && s.end != null && s.end!! > s.start!!) {
             a = s.start!! + (s.end!! - s.start!!) * cut / maxOf(s.text.length, 1)
         }
-        val first = WSyl(left, s.start, a ?: s.end, true)
+        val first = WSyl(left, s.start, a ?: s.end, true, s.roman)
         val second = WSyl(right, a ?: s.start, s.end, s.part)
         g.syls.replace(syl, syl + 1, listOf(first, second))
         return "split $left|$right"
@@ -145,21 +154,96 @@ object Ops {
         val got = g.words()
         val want = words?.filter { it in got.indices } ?: got.indices.toList()
         var done = 0
+        val ja = japanese(doc)
+        val lang = lyrics.document.languageOf(tag(doc), doc.lines.take(80).joinToString(" ") { it.text() })
         for (wi in want.sortedDescending()) {
             var run = got[wi]
+            // Cut only after its hyphens: still whole to Auto split, every hyphen cut kept.
+            val past = if (run.size > 1 && !resplit) pastHyphens(run.map { g.syls[it].text }, splits, ja, lang).also {
+                if (it == null) done += joinRuby(doc, idx, voice, g, run)
+            } ?: continue else null
+            var was: List<WSyl>? = null
             if (run.size > 1) {
-                if (!resplit) continue
-                if (splits.isAccepted(g.wordText(run), run.map { g.syls[it].text })) continue
+                if (past == null && splits.isAccepted(g.wordText(run), run.map { g.syls[it].text })) continue
+                was = run.map { g.syls[it] }
                 mergeSyllables(doc, idx, voice, run[0], run.last())
                 run = listOf(run[0])
             }
             val s = g.syls[run[0]]
-            val pieces = splits.split(s.text)
+            val pieces = past ?: splits.split(s.text, ja, lang)
             if (pieces.size < 2) continue
-            g.syls.replace(run[0], run[0] + 1, spread(pieces, s))
+            g.syls.replace(run[0], run[0] + 1, was?.let { recut(pieces, it, s) } ?: spread(pieces, s))
             done++
         }
         return if (done > 0) "cut $done word(s) into syllables" else null
+    }
+
+    private fun tag(doc: WDoc): String =
+        (doc.meta["LanguageISO2"] ?: doc.meta["Language"])?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content ?: it.toString() } ?: ""
+
+    /** Whether the lyric is Japanese, which is what decides how kanji read. */
+    private fun japanese(doc: WDoc): Boolean {
+        return tag(doc).substringBefore('-').lowercase() == "ja" ||
+            doc.lines.any { ln -> ln.groups().any { g -> g.syls.any { scriptOf(it.text) == "ja" } } }
+    }
+
+    /** Pieces cutting through a kanji's reading in brackets, glued back: it is sung as one syllable with it. */
+    private fun joinRuby(doc: WDoc, idx: Int, voice: Int, g: WGroup, run: List<Int>): Int {
+        val starts = run.runningFold(0) { at, k -> at + g.syls[k].text.length }
+        var joined = 0
+        for ((k0, _, p1) in rubyBlocks(g.wordText(run)).reversed()) {
+            val hit = run.filterIndexed { n, _ -> starts[n] < p1 && starts[n + 1] > k0 }
+            if (hit.size > 1 && mergeSyllables(doc, idx, voice, hit.first(), hit.last()) != null) joined++
+        }
+        return joined
+    }
+
+    /**
+     * A word cut only after its hyphens ("n-|n-|nothing") cut further by the
+     * rule; null for any other cut, or where there is nothing more to cut.
+     */
+    private fun pastHyphens(texts: List<String>, splits: Splits, ja: Boolean, lang: String): List<String>? {
+        val word = texts.joinToString("")
+        if (texts != lyrics.document.hyphenCut(word)) return null
+        val pieces = splits.split(word, ja, lang)
+        if (pieces.size <= texts.size || pieces.joinToString("") != word) return null
+        fun seams(of: List<String>) = of.dropLast(1).runningFold(0) { at, p -> at + p.length }.drop(1)
+        return pieces.takeIf { seams(it).containsAll(seams(texts)) }
+    }
+
+    /**
+     * A timed word cut again: every boundary it already had keeps its times,
+     * and only a new cut inside an old syllable shares that syllable's time by
+     * letters. Null where the pieces do not spell the old syllables.
+     */
+    private fun recut(pieces: List<String>, was: List<WSyl>, s: WSyl): MutableList<WSyl>? {
+        if (pieces.joinToString("") != was.joinToString("") { it.text }) return null
+        /** The time at letter [p], as a piece's start or as its end. */
+        fun at(p: Int, opening: Boolean): Double? {
+            var a = 0
+            for (y in was) {
+                val b = a + y.text.length
+                if (if (opening) p in a until b else p in (a + 1)..b) {
+                    if (!y.timed) return null
+                    val end = y.end
+                    if (p == (if (opening) a else b)) return if (opening || end == null) y.start else end
+                    return if (end != null && end > y.start!!) y.start!! + (end - y.start!!) * (p - a) / (b - a) else y.start
+                }
+                a = b
+            }
+            return null
+        }
+        val out = mutableListOf<WSyl>()
+        var from = 0
+        for ((i, p) in pieces.withIndex()) {
+            val a = at(from, true)
+            var b = if (a == null) null else at(from + p.length, false)
+            if (a != null && (b == null || b < a)) b = a
+            from += p.length
+            val ends = p != p.trimEnd() && p.isNotBlank()
+            out.add(WSyl(if (ends) p.trimEnd() else p, a, b, if (ends) false else if (i < pieces.size - 1) true else s.part))
+        }
+        return out.filter { it.text.isNotEmpty() }.toMutableList().ifEmpty { null }
     }
 
     /** One syllable's text and time shared out over the pieces it spells. */
@@ -185,7 +269,9 @@ object Ops {
             out.add(WSyl(text, a, b, part))
         }
         val kept = out.filter { it.text.isNotEmpty() }.toMutableList()
-        return kept.ifEmpty { mutableListOf(WSyl(s.text, s.start, s.end, s.part)) }
+        // Its reading stays whole on the first piece: the seams of one are the romaniser's to find.
+        kept.firstOrNull()?.roman = s.roman
+        return kept.ifEmpty { mutableListOf(WSyl(s.text, s.start, s.end, s.part, s.roman)) }
     }
 
     /** Glue syllables lo..hi (inclusive) back into one timed piece. */
@@ -197,9 +283,13 @@ object Ops {
         val timed = run.filter { it.timed }
         val start = timed.minOfOrNull { it.start!! }
         val end = if (timed.isEmpty()) null else timed.maxOf { it.end ?: it.start!! }
-        g.syls.replace(lo, hi + 1, listOf(WSyl(text, start, end, run.last().part)))
+        g.syls.replace(lo, hi + 1, listOf(WSyl(text, start, end, run.last().part, readingOf(run))))
         return "merged into $text"
     }
+
+    /** Several syllables' readings as one, spaced where their words part. */
+    private fun readingOf(run: List<WSyl>): String = if (run.all { it.roman.isBlank() }) "" else
+        (run.dropLast(1).joinToString("") { it.roman.trim() + if (it.part) "" else " " } + run.last().roman.trim()).trim()
 
     /** Fold [run]'s text and time onto the last syllable of [prev]. */
     private fun glue(prev: List<WSyl>, run: List<WSyl>, gap: String) {
@@ -389,6 +479,11 @@ object Ops {
         val cut = got[word][0]
         val first = WLine(tidy(WGroup(ln.lead.syls.subList(0, cut).toList())), emptyList(), ln.agent)
         val second = WLine(tidy(WGroup(ln.lead.syls.subList(cut, ln.lead.syls.size).toList())), emptyList(), ln.agent)
+        val read = ln.lead.roman.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (read.size == got.size) {            // a whole line's reading, word for word
+            first.lead.roman = read.take(word).joinToString(" ")
+            second.lead.roman = read.drop(word).joinToString(" ")
+        }
         val edge = second.lead.span().first
         for (g in ln.bg) {
             val gs = g.span().first
@@ -406,6 +501,9 @@ object Ops {
         val run = doc.lines.subList(idx, minOf(idx + count, doc.lines.size)).toList()
         if (run.size < 2) return null
         val lead = WGroup(run.flatMap { it.lead.syls })
+        // A reading typed for a whole line has no syllable to come along with.
+        if (run.any { it.lead.roman.isNotBlank() })
+            lead.roman = run.map { it.lead.readAs() }.filter { it.isNotEmpty() }.joinToString(" ")
         val out = WLine(tidy(lead), run.flatMap { it.bg }, run[0].agent)
         out.span().let { out.start = it.first; out.end = it.second }
         if (out.start == null) {
@@ -718,13 +816,16 @@ object Ops {
         val g = doc.at(idx, voice) ?: return null
         if (!(0 <= lo && lo <= hi && hi < g.syls.size)) return null
         val gone = hi - lo + 1
+        // Taking the last syllable off a word leaves the one before it ending
+        // the word, or what is left of it runs straight on into the next one.
+        if (lo > 0 && !g.syls[hi].part) g.syls[lo - 1].part = false
         g.syls.subList(lo, hi + 1).clear()
         tidy(g)
         val ln = doc.lines[idx]
         if (g.syls.isEmpty()) {
             if (voice != 0 && voice - 1 < ln.bg.size) ln.bg.removeAt(voice - 1)
             else if (ln.bg.isNotEmpty()) ln.lead = ln.bg.removeAt(0)
-            else {
+            if (ln.lead.syls.isEmpty() && ln.bg.isEmpty()) {
                 doc.lines.removeAt(idx)
                 return "deleted $gone syllable(s) and the line with them"
             }
@@ -834,7 +935,7 @@ object Ops {
             var text = syl.text
             val cut = sep in text
             if (cut) text = text.replace(sep, "").trimEnd()
-            if (text.isNotEmpty()) cur.add(WSyl(text, syl.start, syl.end, syl.part))
+            if (text.isNotEmpty()) cur.add(WSyl(text, syl.start, syl.end, syl.part, syl.roman))
             if (cut && cur.isNotEmpty()) {
                 cur.last().part = false
                 runs.add(cur)
@@ -980,12 +1081,24 @@ object Ops {
         return if (word in runs.indices) g to runs[word] else g to null
     }
 
-    private fun settle(doc: WDoc, lines: Collection<Int>) {
+    /**
+     * Those of [lines] whose lead has words. The others are an ad-lib's own
+     * row, and stay one whatever is taken out of them.
+     */
+    private fun withLead(doc: WDoc, lines: Collection<Int>): Set<Int> =
+        lines.filter { it in doc.lines.indices && doc.lines[it].lead.syls.isNotEmpty() }.toSet()
+
+    /**
+     * Take the emptied voices off [lines], and the lines left with none; in
+     * [led] ([withLead], before) the first ad-lib takes an emptied lead's place.
+     */
+    private fun settle(doc: WDoc, lines: Collection<Int>, led: Set<Int>) {
         for (line in lines.toSortedSet().reversed()) {
             if (line !in doc.lines.indices) continue
             val ln = doc.lines[line]
             ln.bg = ln.bg.filter { it.syls.isNotEmpty() }.toMutableList()
             if (ln.lead.syls.isEmpty() && ln.bg.isNotEmpty()) {
+                if (line !in led) continue
                 ln.lead = ln.bg[0]
                 ln.bg = ln.bg.drop(1).toMutableList()
             } else if (ln.lead.syls.isEmpty() && ln.bg.isEmpty()) {
@@ -999,6 +1112,7 @@ object Ops {
     /** Remove whole words, wherever they are; an emptied voice or line goes too. */
     fun deleteWords(doc: WDoc, picks: List<Pick>): String? {
         val want = picks.toSet().sortedWith(backToFront)
+        val led = withLead(doc, want.map { it.line })
         var gone = 0
         for (p in want) {
             val (g, run) = wordSyls(doc, p.line, p.voice, p.word)
@@ -1007,7 +1121,7 @@ object Ops {
             tidy(g)
             gone++
         }
-        settle(doc, want.map { it.line })
+        settle(doc, want.map { it.line }, led)
         return if (gone > 0) "deleted $gone word(s)" else null
     }
 
@@ -1016,6 +1130,8 @@ object Ops {
         val want = picks.toSet().sortedWith(compareBy({ it.line }, { it.voice }, { it.word }))
         val dest = doc.group(toLine, toVoice)
         if (dest == null || want.isEmpty()) return null
+        val touched = want.map { it.line } + toLine
+        val led = withLead(doc, touched)
         val runs = dest.words()
         val to = at.coerceIn(0, runs.size)
         var anchor = if (to < runs.size) runs[to][0] else dest.syls.size
@@ -1034,7 +1150,7 @@ object Ops {
         for (run in taken) run.last().part = false
         dest.syls.addAll(anchor, flat)
         tidy(dest)
-        settle(doc, want.map { it.line } + toLine)
+        settle(doc, touched, led)
         return "moved ${taken.size} word(s)"
     }
 

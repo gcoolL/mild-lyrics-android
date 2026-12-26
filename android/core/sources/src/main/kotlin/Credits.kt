@@ -14,7 +14,12 @@ import java.net.URLEncoder
 data class Credit(val name: String, val role: String = "", val mbid: String = "")
 
 /** A song's credits in their groups ("Written by", "Produced by", ...), and where they came from. */
-data class SongCredits(val groups: List<Pair<String, List<Credit>>>, val from: String)
+data class SongCredits(val groups: List<Pair<String, List<Credit>>>, val from: String) {
+    /** Without the placeholders for nobody ("UNKNOWN WRITER"), which answers kept before had; null where nobody else is credited. */
+    fun named(): SongCredits? =
+        copy(groups = groups.map { (label, people) -> label to people.filterNot { noWriter(it.name) } }.filter { it.second.isNotEmpty() })
+            .takeIf { it.groups.isNotEmpty() }
+}
 
 /** A person's songs, most recorded first: each with its other writers, and who likely performs it. */
 data class Songwriter(val name: String, val mbid: String, val songs: List<Written>)
@@ -57,9 +62,9 @@ private fun squash(s: String) = s.split(Regex("\\s+")).filter { it.isNotEmpty() 
 /** The writers a lyric file names (Apple's TTML carries `SongWriters`), as credits without ids. */
 fun creditsFromDoc(doc: JsonObject?): SongCredits? {
     val names = mutableListOf<String>()
-    for (w in (doc?.get("SongWriters") as? JsonArray).orEmpty()) {
-        val n = squash((w as? JsonPrimitive)?.contentOrNull.orEmpty())
-        if (n.isNotEmpty() && names.none { it.equals(n, ignoreCase = true) }) names.add(n)
+    for (w in writersOf(doc)) {
+        val n = squash(w)
+        if (names.none { it.equals(n, ignoreCase = true) }) names.add(n)
     }
     if (names.isEmpty()) return null
     return SongCredits(listOf("Written by" to names.map { Credit(it) }), "the lyrics")
@@ -119,7 +124,7 @@ internal fun appleParse(got: JsonObject?): List<Pair<String, List<Credit>>> {
             val at = a.obj("attributes") ?: continue
             val name = squash(at.textOf("name"))
             val roles = (at["roleNames"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.filter { it.isNotEmpty() }.orEmpty()
-            if (name.isEmpty()) continue
+            if (noWriter(name)) continue
             val label = APPLE_KINDS[kind] ?: if (kind == "production-and-engineering")
                 (if (roles.any { "producer" in it.lowercase() }) "Produced by" else "Mixed and engineered by") else continue
             if (found.getValue(label).none { it.name.equals(name, ignoreCase = true) })
@@ -135,20 +140,18 @@ internal fun appleParse(got: JsonObject?): List<Pair<String, List<Credit>>> {
  * Apple files covers under some ISRCs.
  */
 fun appleCredits(meta: Track, http: Http, store: Store = NoStore, isrc: String = ""): SongCredits? {
-    val tok = appleToken(http, store)
-    if (tok.isEmpty()) return null
     fun ours(at: JsonObject) = sameArtist(at.textOf("artistName"), meta.artist).second &&
         near(at.numOf("durationInMillis") / 1000.0, meta.length)
     var ids = emptyList<String>()
     if (isrc.isNotEmpty())
-        ids = http.amp(tok, "songs?filter[isrc]=${enc(isrc.uppercase())}")?.arr("data").orEmpty()
+        ids = appleAsk(http, store, "songs?filter[isrc]=${enc(isrc.uppercase())}")?.arr("data").orEmpty()
             .filter { r -> r.obj("attributes")?.let { ours(it) } == true }.map { it.textOf("id") }.filter { it.isNotEmpty() }
     if (ids.isEmpty() && meta.title.isNotBlank())
         ids = appleSearch(http, store, "${meta.artist} ${meta.title}".trim(), "")
             .filter { sameSong(it.textOf("name"), meta.title) && ours(it) }
             .map { it.obj("playParams")?.textOf("id").orEmpty() }.filter { id -> id.isNotEmpty() && id.all { it.isDigit() } }
     for (sid in ids.take(1)) {
-        val groups = appleParse(http.amp(tok, "songs/$sid/credits?l=en-US"))
+        val groups = appleParse(appleAsk(http, store, "songs/$sid/credits?l=en-US"))
         if (groups.isNotEmpty()) return SongCredits(groups, "Apple Music")
     }
     return null

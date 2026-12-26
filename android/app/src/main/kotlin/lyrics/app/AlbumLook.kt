@@ -90,9 +90,12 @@ fun AlbumFrame(colors: AlbumColors?, nav: Nav, content: @Composable (top: Dp) ->
         Row(Modifier.padding(start = 12.dp, end = 12.dp, top = statusDp + 8.dp).fillMaxWidth()) {
             val pill = Modifier.heightIn(min = 36.dp).clip(RoundedCornerShape(18.dp))
                 .background(if (colors != null) colors.base.copy(alpha = 0.72f) else Mild.t(0.10f))
-            Row(pill.clickable { nav.back() }.padding(start = 8.dp, end = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            // On its side the cover stands right beside it: the arrow alone, clear of it.
+            val bare = sideways()
+            Row(pill.clickable { nav.back() }.padding(start = if (bare) 9.dp else 8.dp, end = if (bare) 9.dp else 14.dp)
+                .then(if (bare) Modifier.semantics { contentDescription = "Back" } else Modifier), verticalAlignment = Alignment.CenterVertically) {
                 Glyph(Icons.chevronLeft, 18.dp, Mild.t)
-                Text(if (nav.lib.size > 1) "Back" else "Library", color = Mild.t, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                if (!bare) Text(if (nav.lib.size > 1) "Back" else "Library", color = Mild.t, fontSize = 15.sp, fontWeight = FontWeight.Bold,
                      modifier = Modifier.padding(start = 6.dp))
             }
             Spacer(Modifier.weight(1f))
@@ -120,7 +123,10 @@ fun AlbumHero(title: String, artist: String, rest: String, onArtist: (() -> Unit
                                      artist.substringBefore(",").trim(), title, title)
     val names: @Composable (Modifier) -> Unit = { m ->
         Column(m.fillMaxWidth().padding(horizontal = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(title, color = Mild.t, fontSize = 26.sp, fontWeight = FontWeight.Black, lineHeight = 32.sp, textAlign = TextAlign.Center)
+            // On its side a size down and two lines at most, so Play is over the mini player whatever the album is called.
+            val low = sideways()
+            Text(title, color = Mild.t, fontSize = if (low) 20.sp else 26.sp, fontWeight = FontWeight.Black, lineHeight = if (low) 25.sp else 32.sp,
+                 textAlign = TextAlign.Center, maxLines = if (low) 2 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
             Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (artist.isNotBlank()) Text(artist, color = if (onArtist != null) colors?.accent ?: Mild.PINK else Mild.t(0.72f),
                     fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -131,7 +137,16 @@ fun AlbumHero(title: String, artist: String, rest: String, onArtist: (() -> Unit
             }
         }
     }
-    if (motion != null) Box(Modifier.fillMaxWidth()) {
+    // On its side: a cover the height leaves room for, its name and the
+    // buttons under it, all in the left pane without scrolling. The moving
+    // cover plays in the same place, rounded as the still one.
+    if (sideways()) Column(Modifier.fillMaxWidth().padding(top = top - 44.dp, bottom = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(116.dp)) {
+            still(Modifier.fillMaxSize())
+            motion?.invoke(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)))
+        }
+        names(Modifier.padding(top = 8.dp))
+    } else if (motion != null) Box(Modifier.fillMaxWidth()) {
         // A little taller than wide, as Apple's: the foot it fades out over
         // is where the title sits.
         motion(Modifier.fillMaxWidth().aspectRatio(0.84f)
@@ -149,7 +164,7 @@ fun AlbumHero(title: String, artist: String, rest: String, onArtist: (() -> Unit
 
 /** Play and Shuffle, side by side and even, as Apple Music puts them under an album -- in the cover's colour where there is one. */
 @Composable
-fun PlayShuffle(onPlay: () -> Unit, onShuffle: () -> Unit, modifier: Modifier = Modifier, colors: AlbumColors? = null) {
+fun PlayShuffle(onPlay: () -> Unit, onShuffle: () -> Unit, modifier: Modifier = Modifier, colors: AlbumColors? = null, more: @Composable () -> Unit = {}) {
     Row(modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (colors == null) {
             SmallButton("Play", primary = true, icon = Icons.playFill, modifier = Modifier.weight(1f), onClick = onPlay)
@@ -158,6 +173,7 @@ fun PlayShuffle(onPlay: () -> Unit, onShuffle: () -> Unit, modifier: Modifier = 
             Tinted("Play", Icons.playFill, colors.accent, colors.onAccent, Modifier.weight(1f), onPlay)
             Tinted("Shuffle", Icons.shuffle, colors.accent.copy(alpha = 0.16f), colors.accent, Modifier.weight(1f), onShuffle)
         }
+        more()
     }
 }
 

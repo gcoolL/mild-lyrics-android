@@ -10,6 +10,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.serialization.json.*
 import lyrics.clock.Reading
+import lyrics.document.writeWhole
+import lyrics.sources.LastFmBook
+import lyrics.sources.Spelling
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -47,6 +50,26 @@ class LastFm private constructor(context: Context) {
         get() = prefs.getBoolean("spotify", false)
         set(v) { prefs.edit().putBoolean("spotify", v).apply(); version++ }
 
+    /** Other apps' songs while this app's screen is away too. Off, or the videos watched elsewhere go on the profile unasked. */
+    var others: Boolean
+        get() = prefs.getBoolean("others", false)
+        set(v) { prefs.edit().putBoolean("others", v).apply(); version++ }
+
+    /** Whether they are to be followed at all ([Counting]). */
+    val takesOthers: Boolean get() = others && scrobble && sk.isNotEmpty()
+
+    /** Scrobble under the spelling most people's plays are on: the desktop's `lastfm_names`. */
+    var names: Boolean
+        get() = prefs.getBoolean("names", true)
+        set(v) { prefs.edit().putBoolean("names", v).apply(); version++ }
+
+    private val bookFile = java.io.File(app.filesDir, "lastfm-names.json")
+    private val book = LastFmBook(
+        read = { bookFile.takeIf { it.isFile }?.readText() },
+        write = { if (it == null) bookFile.delete() else runCatching { bookFile.writeWhole(it) } },
+        home = { Follow.get(app).lyrics.namesAtHome(it) },
+        ask = { pages(it) })
+
     /** The last failure, in words; empty when fine. */
     var note = ""
         private set
@@ -55,7 +78,8 @@ class LastFm private constructor(context: Context) {
 
     // ------------------------------------------------------------ the API
 
-    private class Failed(val code: Int, msg: String) : Exception(msg)
+    /** [offline]: no connection at all, so Last.fm was never reached (not a refusal, and nothing to back off from). */
+    private class Failed(val code: Int, msg: String, val offline: Boolean = false) : Exception(msg)
 
     private fun sign(p: Map<String, String>): String {
         val raw = p.keys.filter { it != "format" && it != "callback" }.sorted().joinToString("") { it + p[it] }
@@ -64,6 +88,7 @@ class LastFm private constructor(context: Context) {
 
     private fun call(method: String, params: Map<String, String> = emptyMap(), post: Boolean = false): JsonObject {
         val p = linkedMapOf("method" to method, "api_key" to API_KEY) + params
+        stand?.let { return Json.parseToJsonElement(it(p)).jsonObject }
         val all = p + ("api_sig" to sign(p)) + ("format" to "json")
         val body = all.entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" }
         val c = (URL(if (post) API else "$API?$body").openConnection() as HttpURLConnection).apply {
@@ -80,7 +105,9 @@ class LastFm private constructor(context: Context) {
             runCatching { Json.parseToJsonElement(text.ifEmpty { "{}" }).jsonObject }
                 .getOrElse { throw Failed(if (code >= 500) 0 else -code, "HTTP $code") }
         } catch (e: Failed) { throw e
-        } catch (e: Exception) { throw Failed(0, if (e is java.net.UnknownHostException) "offline" else e.message ?: "no answer")
+        } catch (e: Exception) {
+            val off = e is java.net.UnknownHostException || e is java.net.NoRouteToHostException || e is java.net.ConnectException
+            throw Failed(0, if (off) "offline" else e.message ?: "no answer", offline = off)
         } finally { c.disconnect() }
         got["error"]?.let { throw Failed((it as? JsonPrimitive)?.intOrNull ?: -1, got["message"]?.jsonPrimitive?.contentOrNull.orEmpty()) }
         return got
@@ -138,6 +165,8 @@ class LastFm private constructor(context: Context) {
 
     fun signOut() {
         prefs.edit().remove("user").remove("key").remove("queue").apply()
+        named = null
+        net.execute { book.forget() }
         token = ""; note = ""; version++
     }
 
@@ -168,6 +197,9 @@ class LastFm private constructor(context: Context) {
     private var started = 0L
     private var np = false
     private var done = false
+    /** The play in hand, and the spelling chosen for one ([play] to it). */
+    @Volatile private var play = ""
+    @Volatile private var named: Pair<String, Spelling>? = null
 
     /** Called on every poll with what the followed player is doing. */
     fun observe(r: Reading?) {
@@ -176,23 +208,43 @@ class LastFm private constructor(context: Context) {
         if (r == null || !scrobble || r.meta.title.isBlank()) { lastAt = 0L; return }
         val key = "${r.tid}\u0001${r.meta.title}"
         val now = System.currentTimeMillis()
-        if (key != playKey) { playKey = key; heard = 0.0; np = false; done = false; started = now; lastAt = 0L }
+        if (key != playKey) {
+            playKey = key; heard = 0.0; np = false; done = false; started = now; lastAt = 0L
+            play = "$started\n$key"
+        }
         val playing = r.status == "Playing"
-        if (playing && lastAt > 0) heard += ((now - lastAt) / 1000.0).coerceAtMost(1.0)
+        if (playing && lastAt > 0) heard += ((now - lastAt) / 1000.0).coerceAtMost(STEP_MAX)
         lastAt = if (playing) now else 0L
         if (!spotifyToo && r.who.lowercase().contains("spotify")) return
         val length = r.meta.length
         if (length in 0.1..SHORTEST) return
         val t = trackOf(r)
-        if (!np && playing && heard >= NP_AFTER) { np = true; net.execute { send { call("track.updateNowPlaying", t + ("sk" to sk), post = true) } } }
+        if (!np && playing && heard >= NP_AFTER) {
+            np = true
+            val mine = play
+            val song = lyrics.sources.Track(title = r.meta.title, artist = r.meta.artist, album = r.meta.album, length = length)
+            net.execute { start(mine, t, song) }
+        }
         val due = if (length > 0) minOf(SCROBBLE_MAX, length / 2) else SCROBBLE_MAX
         if (!done && heard >= due) {
             done = true
-            save(queue() + JsonObject((t + ("timestamp" to (started / 1000).toString())).mapValues { JsonPrimitive(it.value) }))
+            val under = named?.takeIf { names && it.first == play }?.second
+            save(queue() + JsonObject((t.under(under) + ("timestamp" to (started / 1000).toString())).mapValues { JsonPrimitive(it.value) }))
             retryAt = 0L
             flushDue()
         }
     }
+
+    /** A song heard for a moment: its spelling chosen, then "now playing". */
+    private fun start(mine: String, t: Map<String, String>, song: lyrics.sources.Track) {
+        val got = if (names) runCatching { book.of(song, looks = !Offline.now) }.getOrNull() else null
+        // Skipped meanwhile: it is not what plays now.
+        if (play != mine) return
+        if (got != null) named = mine to got
+        send { call("track.updateNowPlaying", t.under(got) + ("sk" to sk), post = true) }
+    }
+
+    private fun Map<String, String>.under(s: Spelling?) = if (s == null) this else this + mapOf("artist" to s.artist, "track" to s.track)
 
     private fun trackOf(r: Reading): Map<String, String> = buildMap {
         put("artist", r.meta.artist.split(Regex("\\s*(?:,|&| feat\\.? | ft\\.? )\\s*")).first().ifBlank { r.meta.artist })
@@ -213,6 +265,8 @@ class LastFm private constructor(context: Context) {
 
     @Volatile private var sending = false
     @Volatile private var retryAt = 0L
+    /** The last send found no connection: the wait ends as soon as there is one. */
+    @Volatile private var offlineWait = false
     private var tries = 0
 
     private fun queue(): List<JsonObject> = runCatching {
@@ -224,6 +278,10 @@ class LastFm private constructor(context: Context) {
     }
 
     private fun flushDue() {
+        // Offline, plays wait on disk and nobody is asked; back online, they go at once rather than
+        // when a back-off grown through the hours without a connection runs out.
+        if (!Offline.connected || Sends.held) return
+        if (offlineWait) { offlineWait = false; retryAt = 0L }
         if (sending || queue().isEmpty() || System.currentTimeMillis() < retryAt) return
         sending = true
         net.execute {
@@ -237,6 +295,10 @@ class LastFm private constructor(context: Context) {
                 try {
                     call("track.scrobble", p, post = true)
                 } catch (e: Failed) {
+                    if (e.offline) {
+                        retryAt = System.currentTimeMillis() + OFFLINE_RETRY_MS; offlineWait = true
+                        note = "${rows.size} waiting: offline"; save(rows); return@execute
+                    }
                     if (e.code == 0 || e.code in TRANSIENT) {
                         retryAt = System.currentTimeMillis() + BACK_OFF_S[minOf(tries, BACK_OFF_S.size - 1)] * 1000L
                         tries++; note = "${rows.size} waiting: ${e.message}"; save(rows); return@execute
@@ -255,8 +317,13 @@ class LastFm private constructor(context: Context) {
         private const val API_KEY = "f0b2729db92fcf514849073979e816ba"
         private const val SECRET = "d66f1cb1775f9c61d59c037d4df7b097"
         private const val API = "https://ws.audioscrobbler.com/2.0/"
+        /** The tests answer in Last.fm's place: a call of its API, and a song page's plays. */
+        @Volatile internal var stand: ((Map<String, String>) -> String)? = null
+        @Volatile internal var pages: (Spelling) -> lyrics.sources.Plays = { lyrics.sources.LastFmNames.plays(it) }
         private const val AUTH_PAGE = "https://www.last.fm/api/auth/"
         private const val NP_AFTER = 3.0
+        /** Heard between two readings, at most: they come up to [Counting.EVERY_MS] apart. */
+        private const val STEP_MAX = 2.5
         private const val SCROBBLE_MAX = 240.0
         private const val SHORTEST = 30.0
         private const val BATCH = 50
@@ -264,6 +331,8 @@ class LastFm private constructor(context: Context) {
         private const val POLL_MS = 4000L
         private const val POLL_FOR_MS = 300_000L
         private val BACK_OFF_S = listOf(60L, 300L, 900L, 3600L)
+        /** Asked again this soon while the phone thinks it is online but Last.fm's name did not resolve. */
+        private const val OFFLINE_RETRY_MS = 30_000L
         private val TRANSIENT = setOf(8, 11, 16, 29)
         private const val NOT_YET = 14
         private const val BAD_SESSION = 9

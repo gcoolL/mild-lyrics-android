@@ -65,7 +65,9 @@ class LayoutTest {
                 "[${o["line"]!!.jsonPrimitive.int}]@${o["width"]!!.jsonPrimitive.int}"
             val pcs = pieces(o["pieces"]!!)
             val width = o["width"]!!.jsonPrimitive.float
-            val shape = wrapShape(pcs, face(), width)
+            // The desktop spells it "centre", the phone "center".
+            val align = o["align"]?.jsonPrimitive?.content?.replace("centre", "center") ?: "left"
+            val shape = wrapShape(pcs, face(), width, align)
 
             val wantRows = o["rows"]!!.jsonArray
             if (wantRows.size > 1) wrapped++

@@ -2,6 +2,7 @@ package lyrics.syllables
 
 import kotlinx.serialization.json.*
 import lyrics.document.*
+import lyrics.sources.GeniusRoman
 
 /**
  * The playback model: which line is live, and which syllable inside it.
@@ -13,7 +14,7 @@ import lyrics.document.*
  */
 
 /** How far ahead of its line an ad-lib may sound and still be drawn first. */
-const val BG_LEAD = 0.4
+const val BG_LEAD = 0.3
 
 /** One timed piece of a line, as a renderer reads it. */
 data class Piece(val start: Double, val end: Double, val text: String,
@@ -82,16 +83,19 @@ fun timeline(body: JsonObject?, split: String = "none"): List<Row> {
 
     /**
      * Per-syllable romanisation, when the line is in a script that has one.
-     * Same timings as the original, so it fills in sync with it.
+     * Same timings as the original, so it fills in sync with it; [adlibs] are
+     * unglued from it.
      */
-    fun romanOf(group: JsonObject?): List<Piece> {
+    fun romanOf(group: JsonObject?, adlibs: Set<String> = emptySet()): List<Piece> {
         val syls = timedSyls(group)
         if (syls.none { SCRIPTED_RE.containsMatchIn(it.str("Text")) }) return emptyList()
+        if (straysOnly(syllablesText(JsonArray(syls)))) return emptyList()
         val texts = syls.map { it.str("Text") }
         if (syls.none { it.str("TransliteratedText").isNotEmpty() }) {
             if (!declared && !canRead(texts, japanese)) return emptyList()
         }
-        val (derived, owner) = readings(texts, japanese)
+        fun runsOn(i: Int) = syls[i].flag("IsPartOfWord") && !wordEnds(texts[i], texts.getOrElse(i + 1) { "" })
+        val (derived, owner) = readings(texts, japanese, texts.indices.map { it > 0 && runsOn(it - 1) })
 
         // The source gave nothing usable for this syllable.
         fun failed(y: JsonObject): Boolean {
@@ -103,7 +107,7 @@ fun timeline(body: JsonObject?, split: String = "none"): List<Row> {
 
         val timings = sylsOf(group, "TransliteratedText")
         val rows = syls.indices.map { i ->
-            var rom = syls[i].str("TransliteratedText").trim()
+            var rom = unglue(syls[i].str("TransliteratedText").trim(), adlibs)
             if (failed(syls[i]) || owner[i] in broken)
                 rom = derived[i].trim().ifEmpty { rom.ifEmpty { canon(texts[i]) } }
             val t = timings.getOrNull(i)
@@ -112,12 +116,15 @@ fun timeline(body: JsonObject?, split: String = "none"): List<Row> {
                   rom, false)
         }.toMutableList()
 
-        // A word spanning two syllables stays one word in the reading too.
+        fun asWritten(k: Int) = scriptWanted(texts[k], japanese).isEmpty() && rows[k].text == trim(texts[k]).trim()
+        fun letterwise(k: Int) = scriptWanted(texts[k], japanese) in LETTERWISE
+        // A word spanning two syllables stays one word in the reading too, and
+        // one already in Latin letters is its own reading: "romance" timed
+        // ro / mance was drawn "ro mance".
         for (i in 0 until rows.size - 1) {
-            if (owner[i] >= 0 && owner[i] == owner[i + 1] &&
-                syls[i].flag("IsPartOfWord") &&
-                !wordEnds(syls[i].str("Text"), syls[i + 1].str("Text")))
-                rows[i] = rows[i].copy(part = true)
+            val same = (owner[i] >= 0 && owner[i] == owner[i + 1]) || (letterwise(i) && letterwise(i + 1)) ||
+                (asWritten(i) && asWritten(i + 1))
+            if (same && runsOn(i)) rows[i] = rows[i].copy(part = true)
         }
         for (i in 0 until rows.size - 1) {
             if (SOKUON_RE.containsMatchIn(syls[i].str("Text"))) {
@@ -139,18 +146,18 @@ fun timeline(body: JsonObject?, split: String = "none"): List<Row> {
      * The document is not believed about this: plenty of documents file a
      * TransliteratedText against lines that are already in the Latin alphabet,
      * and drawing that puts a second identical row under a line that needed
-     * nothing doing to it.
+     * nothing doing to it. One's ad-libs the line does not sing are left out.
      */
-    fun romanText(group: JsonObject?, item: JsonObject?): String {
+    fun romanText(group: JsonObject?, item: JsonObject?, adlibs: Set<String> = emptySet()): String {
         val raw = syllablesText(group?.get("Syllables")).ifEmpty { item?.str("Text") ?: "" }
-        if (!foreign(raw)) return ""
+        if (!foreign(raw) || straysOnly(raw)) return ""
+        val own = romanOf(group, adlibs).filter { it.text.isNotEmpty() }
+            .joinToString("") { it.text + if (it.part) "" else " " }.trim()
         for (src in listOf(group, item)) {
-            val got = (src?.get("TransliteratedText") as? JsonPrimitive)
-                ?.takeIf { it.isString }?.content ?: continue
-            return if (SCRIPTED_RE.containsMatchIn(got)) "" else got
+            val got = src?.str("TransliteratedText") ?: continue
+            if (got.isNotBlank() && !SCRIPTED_RE.containsMatchIn(got)) return GeniusRoman.unsung(got, raw, own)
         }
-        return romanOf(group).map { it.text }.filter { it.isNotEmpty() }
-            .joinToString(" ").trim()
+        return own.ifEmpty { readLine(raw, japanese) }
     }
 
     /**
@@ -165,23 +172,27 @@ fun timeline(body: JsonObject?, split: String = "none"): List<Row> {
 
     // A reading that cannot be made costs the line its romanisation, never the
     // line: a dictionary that failed to load once blanked every Japanese song.
-    fun romanOfSafe(g: JsonObject?) = runCatching { romanOf(g) }.getOrDefault(emptyList())
-    fun romanTextSafe(g: JsonObject?, i: JsonObject?) = runCatching { romanText(g, i) }.getOrDefault("")
+    fun romanOfSafe(g: JsonObject?, a: Set<String> = emptySet()) = runCatching { romanOf(g, a) }.getOrDefault(emptyList())
+    fun romanTextSafe(g: JsonObject?, i: JsonObject?, a: Set<String> = emptySet()) = runCatching { romanText(g, i, a) }.getOrDefault("")
+
+    fun firstSung(g: JsonObject?): Double? =
+        (g?.get("Syllables") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            .mapNotNull { it.num("StartTime") }.minOrNull()
 
     val out = mutableListOf<Row>()
+    // A line runs from its first word to its last; the stated times count only where it has no syllables.
     for ((group, item) in items.withIndex()) {
         val lead = item["Lead"] as? JsonObject
-        val end = (lead ?: item).num("EndTime")
+        val end = lastSung(lead) ?: (lead ?: item).num("EndTime")
+        val adlibs = adlibWords(lead, item)
         var here = out.size
-        out.add(Row(lineStart(item), end, lineText(item), sylsOf(lead),
-                    romanOfSafe(lead), romanTextSafe(lead, item),
+        out.add(Row(firstSung(lead) ?: lineStart(item), end, lineText(item), sylsOf(lead),
+                    romanOfSafe(lead, adlibs), romanTextSafe(lead, item, adlibs),
                     item.flag("OppositeAligned"), false, group, lastSung(lead)))
-        val leadStarts = (lead?.get("Syllables") as? JsonArray).orEmpty()
-            .filterIsInstance<JsonObject>().mapNotNull { it.num("StartTime") }
-        val leadStart = leadStarts.minOrNull() ?: out[here].start
+        val leadStart = out[here].start
         for ((nth, g) in groupsOf(item["Background"]).withIndex()) {
-            val gs = g.num("StartTime")
-            val ge = g.num("EndTime")
+            val gs = firstSung(g) ?: g.num("StartTime")
+            val ge = lastSung(g) ?: g.num("EndTime")
             val text = (g["Text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 ?: syllablesText(g["Syllables"])
             if (text.isBlank()) continue
@@ -196,8 +207,54 @@ fun timeline(body: JsonObject?, split: String = "none"): List<Row> {
                             writtenAhead = g.flag("WrittenAhead"), bgNth = nth))
         }
     }
+    // A romanisation that only repeats the line it is under says nothing.
+    for ((i, ln) in out.withIndex()) {
+        val rom = ln.textRoman.ifEmpty { ln.sylsRoman.joinToString("") { it.text + if (it.part) "" else " " } }
+        if (rom.isNotEmpty() && sameWords(ln.text, rom)) out[i] = ln.copy(textRoman = "", sylsRoman = emptyList())
+    }
     val synced = out.filter { it.start != null }
     return if (synced.isEmpty()) out else synced
+}
+
+private val HAS_BRACKET = Regex("[(\\[（]")
+private val BRACKET_RUN = Regex("[(（]([^()（）]*)[)）]")
+
+/** The words of a line's ad-libs, folded: what its own reading brackets when its text has none, and its backing voices' Latin words. */
+private fun adlibWords(lead: JsonObject?, item: JsonObject): Set<String> {
+    fun fold(w: String) = w.lowercase().filter { it.isLetterOrDigit() }
+    val got = HashSet<String>()
+    if (!HAS_BRACKET.containsMatchIn(syllablesText(lead?.get("Syllables")))) for (src in listOf(lead, item))
+        for (m in BRACKET_RUN.findAll(src?.str("TransliteratedText") ?: "")) m.groupValues[1].split(Regex("\\s+")).mapTo(got, ::fold)
+    for (g in groupsOf(item["Background"])) {
+        val syls = (g["Syllables"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+        if (!SCRIPTED_RE.containsMatchIn(syllablesText(g["Syllables"]))) syls.mapTo(got) { fold(it.str("Text")) }
+    }
+    return got.filterTo(HashSet()) { w -> w.length > 1 && w.all { it.code < 128 } }
+}
+
+/** A syllable's reading without the ad-lib words a file glued onto it ("toHeyHey"): only where a capital meets the reading, never all of it. */
+private fun unglue(reading: String, words: Set<String>): String {
+    var rom = reading
+    var changed = words.isNotEmpty()
+    while (changed) {
+        changed = false
+        for (w in words) {
+            val n = w.length
+            if (rom.length <= n) continue
+            if (rom.takeLast(n).lowercase() == w && rom[rom.length - n].isUpperCase() && rom[rom.length - n - 1].isLowerCase()) {
+                rom = rom.dropLast(n); changed = true
+            } else if (rom.take(n).lowercase() == w && rom[0].isUpperCase() && rom[n].isUpperCase()) {
+                rom = rom.drop(n); changed = true
+            }
+        }
+    }
+    return rom
+}
+
+/** Whether a romanisation only repeats the line it is under (letters and digits, width and case folded). */
+internal fun sameWords(text: String, rom: String): Boolean {
+    fun fold(s: String) = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKC).lowercase().filter { it.isLetterOrDigit() }
+    return fold(text).let { it.isNotEmpty() && it == fold(rom) }
 }
 
 /**
@@ -231,6 +288,27 @@ fun activeIndices(lines: List<Row>, pos: Double): List<Int> {
         if (until == null || pos <= until) live.add(i)
     }
     return live
+}
+
+/**
+ * The lines to treat as current: those covering [pos], or else the line just
+ * finished, held through the gap until the next line (an interlude's dots
+ * count as one) begins -- the desktop's `sounding`. Without the hold a line
+ * lost its sung colour the moment its last word ended.
+ */
+fun sounding(lines: List<Row>, pos: Double): List<Int> {
+    val live = activeIndices(lines, pos)
+    if (live.isNotEmpty()) return live
+    var held = -1
+    var heldEnd = Double.NEGATIVE_INFINITY
+    for ((i, ln) in lines.withIndex()) {
+        val s = ln.start ?: continue
+        if (s > pos) continue
+        val end = ln.end ?: s
+        if (held < 0 || end >= heldEnd) { held = i; heldEnd = end }
+    }
+    if (held >= 0) return listOf(held)
+    return if (lines.isNotEmpty()) listOf(0) else emptyList()
 }
 
 /**
@@ -278,23 +356,34 @@ private fun outlasts(here: Row, then: Row): Boolean {
  *
  * [lead] moves the view early, but only within [lead] seconds of the next
  * line's start and only once the line before it has finished singing. A line
- * still sounding is never scrolled away from to make room for the next one.
+ * still sounding is never scrolled away from to make room for the next one,
+ * unless [atStart]: "Overlapping lines scroll at: next start" lets it go once
+ * the next one begins.
  */
-fun focusIndex(lines: List<Row>, pos: Double, lead: Double = 0.0): Int {
-    val real = lines.indices.filter { !lines[it].background && lines[it].start != null }
+fun focusIndex(lines: List<Row>, pos: Double, lead: Double = 0.0, atStart: Boolean = false): Int {
+    var held = focusHeld
+    if (held == null || held.lines !== lines || held.n != lines.size) {
+        val opened = HashMap<Int, Double>()
+        for (ln in lines) {
+            val s = ln.start
+            if (ln.background && s != null) opened[ln.group] = minOf(s, opened[ln.group] ?: s)
+        }
+        held = FocusHeld(lines, lines.size,
+            lines.indices.filter { !lines[it].background && lines[it].start != null }.toIntArray(), opened)
+        focusHeld = held
+    }
+    val real = held.real
+    val opened = held.opened
     if (real.isEmpty()) {
         val started = lines.indices.filter {
             lines[it].start != null && lines[it].start!! <= pos
         }
         return started.lastOrNull() ?: (if (lines.isNotEmpty()) 0 else -1)
     }
-    val opened = mutableMapOf<Int, Double>()
-    for (ln in lines) {
-        val s = ln.start
-        if (ln.background && s != null)
-            opened[ln.group] = minOf(s, opened[ln.group] ?: s)
-    }
-    var at = 0
+    // Every step taken at an earlier position is taken again at a later one, so the walk
+    // picks up where it stopped: a long file was walked from the top each frame.
+    val step = held.step
+    var at = if (step != null && step.lead == lead && step.atStart == atStart && step.pos <= pos) step.at else 0
     while (at + 1 < real.size) {
         val here = lines[real[at]]
         val then = lines[real[at + 1]]
@@ -302,12 +391,19 @@ fun focusIndex(lines: List<Row>, pos: Double, lead: Double = 0.0): Int {
         if (then.start!! > pos) {
             val early = lead > 0.0 && then.start!! - pos <= lead
             val adlib = opened[then.group]
-            if (!(done && (early || (adlib != null && adlib <= pos)))) break
-        } else if (!(done || outlasts(here, then))) break
+            if (!((early && (done || atStart)) || (done && adlib != null && adlib <= pos))) break
+        } else if (!(atStart || done || outlasts(here, then))) break
         at += 1
     }
+    held.step = FocusStep(pos, lead, atStart, at)
     return real[at]
 }
+
+private class FocusStep(val pos: Double, val lead: Double, val atStart: Boolean, val at: Int)
+private class FocusHeld(val lines: List<Row>, val n: Int, val real: IntArray, val opened: Map<Int, Double>) {
+    @Volatile var step: FocusStep? = null
+}
+@Volatile private var focusHeld: FocusHeld? = null
 
 /** A line with the syllables sung so far marked, for a terminal. */
 fun karaoke(line: Row, pos: Double, color: Boolean): String {

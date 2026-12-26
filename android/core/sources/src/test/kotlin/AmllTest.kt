@@ -39,6 +39,7 @@ class AmllTest {
                 title = m["title"]!!.jsonPrimitive.content,
                 artist = m["artist"]!!.jsonPrimitive.content,
             )
+            amllRested()
             val http = Canned(o["answers"]!!.jsonObject)
             // A fresh store per case: the index is cached once fetched, and
             // sharing one would make the request counts depend on case order.

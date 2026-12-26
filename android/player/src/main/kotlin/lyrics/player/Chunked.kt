@@ -70,15 +70,21 @@ class Chunked(private val upstream: DataSource) : DataSource {
                 if (r != C.RESULT_END_OF_INPUT) break
             }
             // This chunk is done: the next one, unless the file is.
-            if (chunkShort) return C.RESULT_END_OF_INPUT
+            if (chunkShort) return over()
             upstream.close()
             if (end in 0..pos) return C.RESULT_END_OF_INPUT
             openChunk()
         }
-        if (r == C.RESULT_END_OF_INPUT) return r
+        if (r == C.RESULT_END_OF_INPUT) return over()
         pos += r
         chunkLeft -= r
         return r
+    }
+
+    /** The host stopped sending: the end only where the file ends, else the song would end in the middle. */
+    private fun over(): Int {
+        if (end >= 0 && pos < end) throw java.io.EOFException("the stream ended early: $pos of $end bytes")
+        return C.RESULT_END_OF_INPUT
     }
 
     override fun getUri(): Uri? = upstream.uri

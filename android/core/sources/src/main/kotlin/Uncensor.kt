@@ -46,7 +46,8 @@ fun uncensor(doc: JsonObject?, donors: List<JsonObject>, title: String = "", alb
     for (donor in donors) {
         val (got, mends) = unmaskWith(out, donor)
         if (mends > 0) {
-            out = unlump(got) ?: got
+            // Spicy's words may be among them now (the explicit pressing's): marked as its own, so they are not saved.
+            out = (unlump(got) ?: got).edit(*spicyStamp(donor))
             total += mends
             if (maskedWords(out) == 0) break
         }

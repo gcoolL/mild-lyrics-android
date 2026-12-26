@@ -358,6 +358,19 @@ internal fun creditOf(song: JsonObject?): String {
     return bits.joinToString(" · ")
 }
 
+private fun userUrl(one: JsonObject?): String =
+    (one?.textOf("url") ?: "").trim().takeIf { it.startsWith("https://genius.com/") } ?: ""
+
+/** The names [creditOf] prints, each beside its profile page, in the order the line prints them. */
+private fun creditLinks(song: JsonObject?): List<Pair<String, String>> {
+    if (song == null) return emptyList()
+    val seen = mutableSetOf<String>()
+    val people = listOf("lyrics_marked_complete_by", "lyrics_marked_staff_approved_by").map { song[it] as? JsonObject } +
+        (song["verified_lyrics_by"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            .filter { val n = userName(it); n.isNotEmpty() && seen.add(n.lowercase()) }
+    return people.map { userName(it) to userUrl(it) }.filter { (n, u) -> n.isNotEmpty() && u.isNotEmpty() }
+}
+
 /** Every name Genius credits on a hit, however it files them. */
 private fun namesOn(hit: JsonObject): List<String> {
     val out = mutableListOf<String>()
@@ -525,7 +538,9 @@ fun fromGenius(token: String, meta: Track, http: Http): JsonObject? {
     }
     val songId = best?.second ?: return null
 
-    val credit = creditOf(songOf(token, songId, http))
+    val about = songOf(token, songId, http)
+    val credit = creditOf(about)
+    val links = creditLinks(about)
     var marked = voicedLines(lyricsFor(songId, http, markup = true))
     if (marked.isEmpty()) {
         marked = cleanLines(lyricsFor(songId, http)).map { Voiced(it, "", "") }
@@ -544,6 +559,9 @@ fun fromGenius(token: String, meta: Track, http: Http): JsonObject? {
     return buildJsonObject {
         put("Type", "Static")
         put("Content", JsonArray(content))
-        if (credit.isNotEmpty()) put("_words_by", credit)
+        if (credit.isNotEmpty()) {
+            put("_words_by", credit)
+            if (links.isNotEmpty()) put("_words_links", JsonArray(links.map { (n, u) -> JsonArray(listOf(JsonPrimitive(n), JsonPrimitive(u))) }))
+        }
     }
 }

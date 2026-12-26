@@ -138,8 +138,18 @@ fun timely(pairs: Map<Int, Int>, bit: List<JsonObject>, dit: List<JsonObject>,
     }
     val keys = delta.keys.sorted()
     if (keys.size < 4) return pairs
+    /** Each line's words, which time it is said, and how many times in all. */
+    fun nth(items: List<JsonObject>): List<Triple<String, Int, Int>> {
+        val seen = HashMap<String, Int>()
+        val at = items.map { x -> lineKey(lineText(x)).let { k -> k to seen.merge(k, 1, Int::plus)!! } }
+        return at.map { (k, n) -> Triple(k, n, seen.getValue(k)) }
+    }
+    val a = nth(bit)
+    val b = nth(dit)
     val out = LinkedHashMap(pairs)
     for ((pos, i) in keys.withIndex()) {
+        // The same time of as many: it cannot be the wrong repeat.
+        if (a[i] == b[pairs.getValue(i)]) continue
         val near = keys.subList(maxOf(0, pos - 3), minOf(keys.size, pos + 4))
             .filter { it != i }.map { delta[it]!! }.sorted()
         if (near.isNotEmpty() && Math.abs(delta[i]!! - near[near.size / 2]) > tol) {

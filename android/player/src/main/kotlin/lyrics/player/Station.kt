@@ -88,6 +88,10 @@ class Station private constructor(private val context: Context) {
     /** The recording each song known by name was found as, by track id. */
     private val found = ConcurrentHashMap<Long, String>()
 
+    /** The link (or the file) each streamed song was last read from, by track id: it says what the sound is. */
+    private val links = ConcurrentHashMap<Long, String>()
+    fun linkOf(id: Long): String? = links[id]
+
     /** Covers for streamed tracks that came with one, by track id. */
     val streamArt = ConcurrentHashMap<Long, String>()
 
@@ -102,6 +106,97 @@ class Station private constructor(private val context: Context) {
 
     fun trackOf(id: Long): Track? = byId[id] ?: streamed[id]
 
+    // ------------------------------------------------------------ on this phone
+
+    private val settings = context.getSharedPreferences("mild-settings", Context.MODE_PRIVATE)
+    val heard = HeardStore.get(context)
+
+    /** Offline mode (`home_offline`): songs on this phone only, and nothing asked of the network for them. */
+    val offline: Boolean get() = Net.offline(settings.getString("home_offline", "auto") ?: "auto")
+
+    /** How many coming songs are fetched whole while there is Wi-Fi (`home_ahead`). */
+    private val aheadN: Int get() = runCatching { settings.getInt("home_ahead", AHEAD) }.getOrDefault(AHEAD).coerceIn(0, AHEAD_MAX)
+
+    /**
+     * The file a streamed song plays from instead, online too: the same names, the same cut (a
+     * live or remix title on one side only is another), and a length within 3 s.
+     */
+    fun fileFor(t: Track): Track? {
+        if (t.id >= 0) return t
+        val f = fileOf(t.title, t.artist) ?: return null
+        if (t.length > 0 && f.length > 0 && Math.abs(t.length - f.length) > 3) return null
+        return f.takeIf { sameCut(t.title, f.title) }
+    }
+
+    /** The kept copy a streamed song plays from, or null: one upload's own, else the one of its name. */
+    fun keptFor(t: Track): HeardSong? =
+        if (t.uri.startsWith(FIND)) found[t.id]?.let { heard.of(HeardStore.idOf(it)) } ?: heard.named(t.title, t.artist, t.length)
+        else heard.of(HeardStore.idOf(t.uri)) ?: heard.named(t.title, t.artist, t.length)
+
+    /** Whether a song plays with no connection: its file, a kept copy, or a paired device's on this network. */
+    fun ready(t: Track): Boolean =
+        t.id >= 0 || t.uri.startsWith("http://") || fileFor(t) != null || keptFor(t) != null
+
+    /** A kept song as one to play. */
+    fun trackOf(s: HeardSong): Track {
+        val t = streamedTrack(key = s.uri, title = s.title, artist = s.artist, album = s.album, length = s.length, uri = s.uri)
+        streamed.putIfAbsent(t.id, t)
+        if (s.art.isNotEmpty()) streamArt.putIfAbsent(t.id, s.art)
+        return t
+    }
+
+    /** The songs kept once heard that are not also a file here, the last played first. */
+    fun keptSongs(): List<Track> = heard.all().map(::trackOf).filter { fileFor(it) == null }
+
+    /** Everything that plays without a connection: the files, then the kept songs. */
+    fun allHere(): List<Track> = tracks + keptSongs()
+
+    /** Which way the queue last moved: over a song that cannot play, it goes on that way. */
+    private var goingBack = false
+
+    /** Offline, the queue's song that cannot play now gives way to the next one that can. */
+    private fun stepOver() {
+        val p = player ?: return
+        if (!offline || override != null) return
+        val here = p.currentMediaItemIndex
+        // An entry with no number is a radio station's: not one to step over.
+        fun plays(i: Int): Boolean = p.getMediaItemAt(i).mediaId.toLongOrNull() == null || ready(trackAt(p, i))
+        if (p.mediaItemCount == 0 || plays(here)) return
+        val order = playOrder(p)
+        val at = order.indexOf(here)
+        val next = (if (goingBack) order.take(at.coerceAtLeast(0)).lastOrNull(::plays) else null) ?: order.drop(at + 1).firstOrNull(::plays)
+        if (next == null) {
+            if (radioOn || autoplay) { resume = true; fillUp() }
+            lastError = "You're offline, and nothing else in the queue is on this phone"
+            version++
+            return
+        }
+        val play = p.playWhenReady
+        p.seekToDefaultPosition(next)
+        p.prepare()
+        p.playWhenReady = play
+    }
+
+    /** The connection came or went. A song still to come over it gives way to the next one here. */
+    private val onNet: (Boolean) -> Unit = { up ->
+        main.post {
+            version++
+            if (!up && player?.playbackState.let { it == Player.STATE_BUFFERING || it == Player.STATE_IDLE }) stepOver()
+            if (up) {
+                failedInRow = 0
+                // Stopped by the connection going (onPlayerError), still meant to play: on it goes.
+                player?.takeIf { it.playbackState == Player.STATE_IDLE && it.playWhenReady && Trouble.of(it.playerError) == Trouble.NET }?.prepare()
+                fillUp()
+            }
+        }
+    }
+
+    /** Each of the phone's songs' genre, read with the library; empty until then. */
+    @Volatile private var genres: Map<Long, String> = emptyMap()
+    fun genreOf(id: Long): String = genres[id].orEmpty()
+    /** Told, on the main thread, once the genres are read. */
+    @Volatile var onGenres: (() -> Unit)? = null
+
     /**
      * The player's own position, in ms, and whether it is playing -- read on
      * the main thread, where the player lives. Exact where the media
@@ -111,8 +206,22 @@ class Station private constructor(private val context: Context) {
      */
     fun live(): Pair<Long, Boolean>? = (override ?: player)?.let { it.currentPosition.coerceAtLeast(0L) to it.isPlaying }
 
+    /** The library's file of a song by its name, for the lyrics that come with it. */
+    fun fileOf(title: String, artist: String): Track? {
+        val key = lyrics.clock.songKey(title, artist)
+        val by = byKey?.takeIf { it.first === tracks }?.second ?: tracks.associateBy { t ->
+            val (name, who) = lyrics.clock.songFromVideo(t.title, t.artist)
+            lyrics.clock.songKey(name, who)
+        }.also { byKey = tracks to it }
+        return by[key]
+    }
+    @Volatile private var byKey: Pair<List<Track>, Map<String, Track>>? = null
+
     /** The player the session hands out instead, while casting; the clock reads it. */
     @Volatile var override: Player? = null
+
+    /** A file's details were changed by hand. */
+    fun edited(id: Long) = identify.byHand(id)
 
     /** Read the library again (on start, and when a screen asks). */
     fun rescan(then: () -> Unit = {}) {
@@ -122,6 +231,9 @@ class Station private constructor(private val context: Context) {
             tracks = got
             byId = got.associateBy { it.id }
             main.post { version++; then() }
+            genres = runCatching { library.genres() }.getOrDefault(emptyList())
+                .flatMap { g -> g.trackIds.map { it to g.name } }.toMap()
+            main.post { onGenres?.invoke() }
             // Identify songs: the files whose tags do not name them, asked about
             // once each, and the list read again when some were named.
             if (identify.on() && raw.any { identify.unsure(it) }) {
@@ -148,12 +260,24 @@ class Station private constructor(private val context: Context) {
         override fun run() {
             val p = player ?: return
             note(p)
+            passStuck(p)
             // Paused, the queue was saved as it stopped (onIsPlayingChanged)
             // and nothing moves: rewriting it every five seconds, all night,
             // and waking every second to look, only cost battery.
             if (p.isPlaying && System.currentTimeMillis() - savedAt > 5000) saveNow()
             main.postDelayed(this, if (p.isPlaying) 1000 else 5000)
         }
+    }
+
+    /**
+     * The song is over and the next one never loaded: ExoPlayer keeps such a failure to itself until
+     * the song is reached, and goes on "playing" the finished one in silence for good. Going there
+     * shows it, and [listener] then asks again or steps over it.
+     */
+    private fun passStuck(p: Player) {
+        if (!p.isPlaying || !ranOut(p.currentPosition, p.duration, p.totalBufferedDuration)) return
+        if (p.repeatMode == Player.REPEAT_MODE_ONE) p.seekTo(0L)
+        else if (p.hasNextMediaItem()) p.seekToNextMediaItem()
     }
 
     private fun note(p: Player) {
@@ -207,19 +331,23 @@ class Station private constructor(private val context: Context) {
             if (faded) Volume.fadedOut = null
             when {
                 faded || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
-                reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> finished(natural = true, neutral = false)
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> { goingBack = false; finished(natural = true, neutral = false) }
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> {
                     val order = playOrder(p)
                     val back = order.indexOf(p.currentMediaItemIndex).let { it >= 0 && it < order.indexOf(curIdx) }
+                    goingBack = back
                     finished(natural = false, neutral = false, back = back)
                 }
-                else -> finished(natural = false, neutral = true)
+                else -> { goingBack = false; finished(natural = false, neutral = true) }
             }
+            if (curId < 0) keepHeard(curId, System.currentTimeMillis() - curSince)
             curId = -1L
             note(p)
+            if (offline) main.post(::stepOver)
             fillUp()
             measure(trackOf(curId))
             warmNext(p)
+            main.removeCallbacks(fetchAhead); main.postDelayed(fetchAhead, AHEAD_AFTER)
             trickle()
             version++
         }
@@ -237,12 +365,25 @@ class Station private constructor(private val context: Context) {
         override fun onPlayerError(error: PlaybackException) {
             val p = player ?: return
             val id = p.currentMediaItem?.mediaId?.toLongOrNull() ?: return
-            // A streamed link the host stopped honouring: forget it and ask
-            // again, once.
-            if (id < 0 && retried.add(id)) {
-                ((streamer ?: finder) as? CachedStreamer)?.forget(id)
+            if (offline && id < 0 && trackOf(id)?.let { !ready(it) } != false) { main.post(::stepOver); return }
+            val what = Trouble.of(error)
+            android.util.Log.i("MildStream", "stopped at ${p.currentPosition / 1000} s, $what: ${error.cause ?: error}")
+            // Begun again where it stopped ([Patience] has asked for other links by then). Only that:
+            // whether it plays is the listener's, and a paused song started by itself here.
+            if (id < 0 && again.ask(id, p.currentPosition, android.os.SystemClock.elapsedRealtime())) {
+                // Nor a kept copy the player cannot read.
+                if (what == Trouble.BROKEN && generateSequence<Throwable>(error) { it.cause }.none { it is OtherFile } &&
+                    links[id]?.startsWith("https://kept.") == true) trackOf(id)?.let(::keptFor)?.let { heard.drop(it.id) }
                 p.prepare()
-                p.play()
+                return
+            }
+            again.forget()
+            // Paused: pressing play asks again.
+            if (!p.playWhenReady) return
+            // No connection is not a bad song, and the next one needs it too.
+            if (id < 0 && what == Trouble.NET) {
+                lastError = "No connection. It goes on when there is one."
+                version++
                 return
             }
             // Otherwise say so, and move on rather than sitting silent on a
@@ -265,7 +406,6 @@ class Station private constructor(private val context: Context) {
             if (p.hasNextMediaItem()) {
                 p.seekToNextMediaItem()
                 p.prepare()
-                p.play()
             }
         }
 
@@ -275,7 +415,12 @@ class Station private constructor(private val context: Context) {
             if (isPlaying && lastError.isNotEmpty()) { lastError = ""; version++ }
         }
     }
-    private val retried = java.util.Collections.synchronizedSet(HashSet<Long>())
+    private val again = Again()
+
+    /** A link its host would not honour, wherever it was read: nobody is handed it again. */
+    fun refused(link: String) {
+        for (s in setOf(streamer, finder)) (s as? CachedStreamer)?.refused(link)
+    }
 
     private val ahead = Executors.newSingleThreadExecutor { r -> Thread(r, "stream-ahead").apply { isDaemon = true } }
     private val warmed: MutableSet<Long> = ConcurrentHashMap.newKeySet()
@@ -294,7 +439,51 @@ class Station private constructor(private val context: Context) {
         for (i in order.subList(here, minOf(order.size, here + 2))) {
             val id = p.getMediaItemAt(i).mediaId.toLongOrNull() ?: continue
             if (id >= 0 || streamed[id] == null || !warmed.add(id)) continue
-            ahead.execute { if (runCatching { resolveStream(id) }.getOrNull() == null) warmed.remove(id) }
+            if (offline) { warmed.remove(id); continue }
+            ahead.execute { if (runCatching { source(id) }.getOrNull() == null) warmed.remove(id) }
+        }
+    }
+
+    /** What reads a link: set by the player, for what is fetched beside it. */
+    @Volatile var upstream: androidx.media3.datasource.DataSource.Factory? = null
+
+    private val keeping = Executors.newSingleThreadExecutor { r -> Thread(r, "heard-store").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
+
+    /**
+     * A streamed song was left after [ms] of it: past [HEARD_AFTER] what the player had not read yet
+     * is fetched, so it is kept whole. On a connection paid for by its size only a song heard halfway.
+     */
+    private fun keepHeard(id: Long, ms: Long) {
+        val key = keys[id] ?: return
+        val long = trackOf(id)?.length ?: 0.0
+        val enough = ms >= HEARD_AFTER && (!Net.metered || long > 0 && ms / 1000.0 >= long / 2)
+        val url = links[id].orEmpty()
+        val up = upstream
+        keeping.execute {
+            if (enough && up != null && url.startsWith("https://") && !offline) heard.finish(key, url, up) else heard.look(key)
+        }
+    }
+
+    /** The coming songs saved whole, so they start from the phone (`home_ahead`): on Wi-Fi only. */
+    private val fetchAhead = Runnable {
+        val p = player ?: return@Runnable
+        val n = aheadN
+        if (n == 0 || !heard.on || offline || Net.metered || !p.isPlaying || override != null) return@Runnable
+        val order = playOrder(p)
+        val here = order.indexOf(p.currentMediaItemIndex)
+        if (here < 0) return@Runnable
+        val now = p.currentMediaItem?.mediaId
+        for (i in order.drop(here + 1).take(n)) {
+            val id = p.getMediaItemAt(i).mediaId.toLongOrNull() ?: continue
+            if (id >= 0 || streamed[id] == null) continue
+            keeping.execute {
+                val up = upstream ?: return@execute
+                if (offline || Net.metered || runCatching { player?.currentMediaItem?.mediaId }.getOrNull().let { it != null && it != now }) return@execute
+                val s = runCatching { source(id) }.getOrNull() ?: return@execute
+                if (s.key == null || !s.uri.startsWith("https://")) return@execute
+                Thread.sleep(AHEAD_WAIT)            // a link just made can be refused for its first seconds
+                heard.finish(s.key, s.uri, up) { !Net.metered && !offline }
+            }
         }
     }
 
@@ -303,13 +492,17 @@ class Station private constructor(private val context: Context) {
         p.addListener(listener)
         main.removeCallbacks(poll)
         main.post(poll)
+        Net.watch(context)
+        Net.onChange.add(onNet)
         rescan()
         if (p.mediaItemCount == 0) restore(p)
     }
 
     fun detach() {
         player?.removeListener(listener)
+        Net.onChange.remove(onNet)
         main.removeCallbacks(poll)
+        main.removeCallbacks(fetchAhead)
         player?.let { note(it); finished(natural = false, neutral = true) }
         saveNow()
         player = null
@@ -414,11 +607,19 @@ class Station private constructor(private val context: Context) {
     @Volatile var heardRecent: () -> List<Pair<String, String>> = {
         plays.recent().take(300).mapNotNull { trackOf(it)?.let { t -> t.title to t.artist } }
     }
+    /** Every song's plays as far back as they are kept ([Autoplay.history]). Read off the main thread. */
+    @Volatile var heardPast: () -> Map<String, Autoplay.Past> = {
+        Autoplay.history(plays.all().mapNotNull { x -> trackOf(x.trackId)?.let { Triple(it.title, it.artist, x.at) } })
+    }
     /** Liked songs as [Autoplay.songKey]s. */
     @Volatile var liked: () -> Set<String> = { emptySet() }
     /** Most-played artists, normalised, weighted 0..1. */
     @Volatile var favourites: () -> Map<String, Double> = { emptyMap() }
     /** Spotify's radio for a song when logged in there, or null. Blocking. */
+    /** Songs the listener keeps skipping, as [Autoplay.songKey] has them: left out where that is asked for. */
+    @Volatile var leftOut: () -> Set<String> = { emptySet() }
+    /** Whether a song is known to have no word-by-word lyrics, where ones with are preferred. */
+    @Volatile var plain: (title: String, artist: String) -> Boolean = { _, _ -> false }
     @Volatile var spotifyRadio: ((title: String, artist: String) -> List<Autoplay.Cand>?)? = null
 
     /** A new queue was started by hand: what autoplay knew about the old one goes. */
@@ -450,7 +651,37 @@ class Station private constructor(private val context: Context) {
     /** A track's YouTube id where it is a YouTube stream, else "". */
     private fun vidOf(t: Track) = if (t.uri.contains("youtu")) AutoSources.vidOf(t.uri) else ""
 
+    /**
+     * Autoplay with no connection: songs here by the same artist, then of the same genre, then the
+     * ones played most -- the desktop's `autoplay_offline`.
+     */
+    private fun autoHere(p: Player) {
+        rebuild = false
+        val order = playOrder(p)
+        val here = order.indexOf(hereIn(p)).coerceAtLeast(0)
+        val need = Autoplay.AHEAD - (order.size - here - 1)
+        if (need <= 0) return
+        val anchorAt = order.take(here + 1).lastOrNull { idAt(p, it) !in auto } ?: order.firstOrNull() ?: return
+        val anchor = trackAt(p, anchorAt)
+        val seen = HashSet<String>()
+        for (i in order) trackAt(p, i).let { seen.addAll(Autoplay.keys(it.title, vidOf(it))) }
+        val times = plays.all().filter { !it.skipped }.groupingBy { it.trackId }.eachCount()
+        val picks = pickHere(anchor, allHere(), genreOf(fileFor(anchor)?.id ?: 0L), ::genreOf, { times[it.id] ?: 0 }, seen, need)
+        if (picks.isEmpty()) return
+        p.addMediaItems(picks.map { t ->
+            auto.add(t.id)
+            reasons[t.id] = "On this phone"
+            if (t.id >= 0) t.asMediaItem(library.artUri(t.albumId)) else streamItem(t)
+        })
+        version++
+        if (resume || p.playbackState == Player.STATE_ENDED) {
+            resume = false
+            main.post { if (p.hasNextMediaItem()) { p.seekToNextMediaItem(); p.prepare(); p.play() } }
+        }
+    }
+
     private fun autoFill(p: Player) {
+        if (offline) { autoHere(p); return }
         val order = playOrder(p)
         val here = order.indexOf(hereIn(p)).coerceAtLeast(0)
         val after = order.drop(here + 1)
@@ -493,7 +724,9 @@ class Station private constructor(private val context: Context) {
         recent.take(80).forEachIndexed { i, (t, a) ->
             if (i < Autoplay.LIKED_REST || Autoplay.songKey(t, a) !in likedKeys) heardTitles.addAll(Autoplay.keys(t))
         }
-        val heardSongs = recent.take(300).map { (t, a) -> Autoplay.songKey(t, a) }.toSet() - likedKeys
+        // Songs played lately rest by days ([Autoplay.resting], below). Too few others: those not among
+        // the last plays come back.
+        val late = recent.take(Autoplay.REST_PLAYS).map { (t, a) -> Autoplay.songKey(t, a) }.toSet() - likedKeys
         val fav = runCatching { favourites() }.getOrDefault(emptyMap())
         val skipped = HashMap(skippedArtists)
         val tally = srcTally.mapValues { it.value.clone() }
@@ -510,26 +743,49 @@ class Station private constructor(private val context: Context) {
             var made: List<Pair<Autoplay.Cand, Track>> = emptyList()
             var answered = false
             try {
-                val used = { c: Autoplay.Cand ->
-                    Autoplay.keys(c).any { it in heardTitles } || Autoplay.songKey(c.title, c.artist) in heardSongs
-                }
-                fun pass(from: List<Track>, tally: Map<String, IntArray>): List<Autoplay.Cand> {
-                    val lists = mutableMapOf<String, Int>()
-                    val cands = runCatching { candidates(from, tally, spotify, used, lists) }.getOrDefault(emptyList())
-                    if (lists.values.any { it >= 0 }) answered = true
-                    val got = Autoplay.pick(cands, want, anchor.artist, heardTitles, heardSongs, emptySet(), likedKeys, fav,
-                                            skipped, queued = queuedPer, lastQueued = lastQueued)
+                val banned = runCatching { leftOut() }.getOrDefault(emptySet())
+                val past = runCatching { heardPast() }.getOrDefault(emptyMap())
+                val resting = Autoplay.resting(past, likedKeys, System.currentTimeMillis() / 1000.0)
+                // Asked once a fill, however many passes it takes.
+                val told = HashMap<String, List<Autoplay.Cand>?>()
+                val spotifyOnce = spotify?.let { ask -> { t: String, a: String ->
+                    val k = "$t\u0001$a"
+                    if (k !in told) told[k] = ask(t, a)
+                    told[k]
+                } }
+                /** [got] so far, and as many more as are wanted, by songs not in [out]. */
+                fun pass(from: List<Track>, tally: Map<String, IntArray>, out: Set<String>, so: List<Autoplay.Cand> = emptyList()): List<Autoplay.Cand> {
+                    val titles = if (so.isEmpty()) heardTitles else heardTitles + so.flatMap { Autoplay.keys(it) }
+                    val used = { c: Autoplay.Cand ->
+                        Autoplay.keys(c).any { it in titles } || Autoplay.songKey(c.title, c.artist) in out
+                    }
+                    val lists = AutoLists(from.map { AutoLists.Seed(it.title, it.artist, it.album, vidOf(it)) }, tally, spotifyOnce, used)
+                    val cands = runCatching { lists.gather() }
+                        .onFailure { android.util.Log.w("MildLyrics", "autoplay's lists failed", it) }.getOrDefault(emptyList())
+                    if (lists.said.values.any { it >= 0 }) answered = true
+                    val per = HashMap(queuedPer)
+                    for (c in so) per.merge(Autoplay.artistOf(c.artist), 1, Int::plus)
+                    val got = Autoplay.pick(cands, want - so.size, anchor.artist, titles, out, banned, likedKeys, fav,
+                                            skipped, queued = per, lastQueued = so.lastOrNull()?.let { Autoplay.artistOf(it.artist) } ?: lastQueued,
+                                            theme = lists.theme?.name.orEmpty(),
+                                            scripts = Autoplay.alphabets(anchor.title, anchor.artist), backed = true,
+                                            plain = { plain(it.title, it.artist) }, past = past)
                     // The desktop's `autoplay-fill` note: which lists answered and what came of it.
                     android.util.Log.i("MildLyrics", "autoplay-fill anchor=${anchor.artist} - ${anchor.title} " +
-                        "seeds=${from.size} lists=$lists cands=${cands.size} want=$want queued=${queuedAuto.size} " +
+                        "seeds=${from.size} lists=${lists.said} theme=${lists.theme} junk=${lists.junk} cands=${cands.size} want=${want - so.size}${if (out === late) " played before" else ""} queued=${queuedAuto.size} " +
                         "got=${got.size} by=${got.groupingBy { Autoplay.artistOf(it.artist) }.eachCount()}")
-                    return got
+                    return so + got
                 }
-                var got = pass(seeds, tally)
+                /** Songs that have rested first; too few of them, some played before come back, last. */
+                fun run(from: List<Track>): List<Autoplay.Cand> {
+                    val fresh = pass(from, tally, resting)
+                    return if (fresh.size < want && !late.containsAll(resting)) pass(from, tally, late, fresh) else fresh
+                }
+                var got = run(seeds)
                 // Nothing new from the anchor's lists (heard through, or skipped
                 // out): carry on from what is playing rather than stop. Skips
                 // still count, so a list skipped out stays out.
-                if (got.isEmpty() && wide.isNotEmpty()) got = pass(wide, tally)
+                if (got.isEmpty() && wide.isNotEmpty()) got = run(wide)
                 made = got.map { it to queued(it) }
             } catch (t: Exception) {
                 android.util.Log.w("MildLyrics", "autoplay-fill failed", t)
@@ -584,9 +840,10 @@ class Station private constructor(private val context: Context) {
             autoHop[t.id] = c.hop
             autoSrc[t.id] = c.src
             reasons[t.id] = "Like ${anchor.title}" + when {
-                c.src.startsWith("yt:") -> " · YouTube Music radio"
+                c.src.startsWith("theme:") -> " · " + c.src.removePrefix("theme:")
+                c.src.startsWith("yt:") || c.src.startsWith("hood:") -> " · YouTube Music radio"
                 c.src.startsWith("sp:") -> " · Spotify radio"
-                c.src.startsWith("dz-top:") -> " · a related artist"
+                c.src.startsWith("dz-top:") || c.src.startsWith("yt-top:") -> " · a related artist"
                 c.src.startsWith("dz:") -> " · ${anchor.artist.substringBefore(",")} radio"
                 else -> ""
             }
@@ -615,67 +872,6 @@ class Station private constructor(private val context: Context) {
         if (c.art.isNotEmpty()) streamArt[t.id] = c.art
         streamed[t.id] = t
         return t
-    }
-
-    /**
-     * Candidate songs, best first, as the desktop's `auto_candidates`:
-     * YouTube Music's song radio for each seed, Spotify's when it answers,
-     * Deezer's artist radio for the first, fused by rank; related artists'
-     * top songs only when those are too few. Skips of a list's songs past
-     * those heard through halve its weight and leave it out at SRC_OUT; the
-     * left-out lists come back as spares only when the rest cannot fill a run,
-     * so skipping never ends it. Blocking: the network thread.
-     */
-    private fun candidates(seeds: List<Track>, tally: Map<String, IntArray>,
-                           spotify: ((String, String) -> List<Autoplay.Cand>?)?,
-                           drop: (Autoplay.Cand) -> Boolean,
-                           said: MutableMap<String, Int> = mutableMapOf()): List<Autoplay.Cand> {
-        val lists = mutableListOf<List<Autoplay.Cand>>()
-        val weights = mutableListOf<Double>()
-        val names = mutableListOf<String>()
-        val spare = mutableListOf<Triple<List<Autoplay.Cand>, Double, String>>()   // left out at SRC_OUT
-        fun add(got: List<Autoplay.Cand>?, w0: Double, name: String, hop: Int = 1): Int? {
-            val net = Autoplay.srcNet(tally, name)
-            said[name] = got?.size ?: -1
-            if (got.isNullOrEmpty()) return null
-            if (net >= Autoplay.SRC_OUT) {
-                spare.add(Triple(got.map { it.copy(hop = hop) }, w0 * Math.pow(Autoplay.SRC_HALF, net.toDouble()), name))
-                return null
-            }
-            lists.add(got.map { it.copy(hop = hop) })
-            weights.add(w0 * Math.pow(Autoplay.SRC_HALF, net.toDouble()))
-            names.add(name)
-            return lists.size - 1
-        }
-        var own: Int? = null
-        for ((n, t) in seeds.take(3).withIndex()) {
-            val w = if (n == 0) 1.0 else 0.5            // the anchor leads; songs heard since widen it
-            val hop = if (n == 0) 1 else 2
-            val vid = vidOf(t).ifEmpty { AutoSources.ytSongOf(t.title, t.artist).orEmpty() }
-            if (vid.isNotEmpty()) {
-                val at = add(AutoSources.ytRadio(vid), w, "yt:$vid", hop)
-                if (n == 0) own = at
-            }
-            if (spotify != null && n < 2)
-                add(runCatching { spotify(t.title, t.artist) }.getOrNull(), w, "sp:" + Autoplay.songKey(t.title, t.artist), hop)
-        }
-        val first = seeds.firstOrNull() ?: return emptyList()
-        val dz = AutoSources.dzArtist(first.artist) ?: 0L
-        if (dz > 0) {
-            val r = AutoSources.dzRadio(dz)
-            add(r, 0.5, "dz:$dz")
-            val o = own
-            if (o != null && r != null && Autoplay.stray(lists[o], r)) weights[o] = minOf(weights[o], Autoplay.STRAY_W)
-            if (Autoplay.fuse(lists, weights, names, drop).size < Autoplay.AHEAD) {
-                for (ra in AutoSources.dzRelated(dz).orEmpty().take(6))
-                    add(AutoSources.dzTop(ra)?.take(4), 0.25, "dz-top:$ra")
-            }
-        }
-        val out = Autoplay.fuse(lists, weights, names, drop)
-        if (spare.isEmpty() || out.size >= Autoplay.AHEAD) return out
-        // every list soured: their songs not yet played carry on after the live ones (desktop 2026-11-29)
-        for ((l, w, n) in spare) { lists.add(l); weights.add(w); names.add(n); said["$n (spare)"] = l.size }
-        return Autoplay.fuse(lists, weights, names, drop)
     }
 
     /**
@@ -711,6 +907,22 @@ class Station private constructor(private val context: Context) {
             .sortedDescending().forEach { p.removeMediaItem(it) }
     }
 
+    /** A streamed song's album and cover put right, in the queue too; what plays goes on (the same address). Main thread. */
+    fun rehome(id: Long, album: String, art: String) {
+        val t = streamed[id] ?: return
+        if (t.album == album && streamArt[id] == art) return
+        streamed[id] = t.copy(album = album)
+        streamArt[id] = art
+        val p = player ?: return
+        for (i in 0 until p.mediaItemCount) {
+            val item = p.getMediaItemAt(i)
+            if (item.mediaId != id.toString()) continue
+            p.replaceMediaItem(i, item.buildUpon().setMediaMetadata(item.mediaMetadata.buildUpon()
+                .setAlbumTitle(album).setArtworkUri(android.net.Uri.parse(art)).setArtworkData(null, null).build()).build())
+        }
+        version++
+    }
+
     /**
      * A streamed track as a queue entry: a `stream:` placeholder, resolved to
      * a real link by the data source at the moment it is read.
@@ -720,30 +932,108 @@ class Station private constructor(private val context: Context) {
         return t.asMediaItem(streamArt[t.id]).buildUpon().setUri("stream:${t.id}").build()
     }
 
+    /** Where a `stream:` song is read from, and the key its bytes are kept under, if they are. */
+    class Source(val uri: String, val key: String? = null)
+
+    /** The store's key of each streamed song read this session, by track id. */
+    private val keys = ConcurrentHashMap<Long, String>()
+
+    private fun said(id: Long, link: String) { if (links.size > 200) links.clear(); links[id] = link }
+
     /**
-     * The real link for a `stream:` placeholder, or null. Blocking; the
-     * loader's thread. A `find:` track -- one known by name -- is looked up
-     * first, at the moment it is about to play, so a fifty-song chart queued
-     * here costs one search per song actually heard.
+     * Where the song behind a `stream:` placeholder is read from, or null: a file of its name here,
+     * the copy kept when it was heard before, else its link. Blocking; the loader's thread.
      */
-    fun resolveStream(id: Long): String? {
+    fun source(id: Long): Source? {
         val t = streamed[id] ?: return null.also { android.util.Log.w("MildStream", "no track for stream:$id") }
         // A paired device's own file, served from it on this network (Mild Connect).
-        if (t.uri.startsWith("http://")) return t.uri
-        val via = streamer ?: finder ?: return null
-        val real = if (!t.uri.startsWith(FIND)) t else {
-            val (title, artist) = t.uri.removePrefix(FIND).split('\u0001').let { it[0] to it.getOrElse(1) { "" } }
-            // Kept beside the entry, not written over its name: a saved queue
-            // keeps "find:" and is looked up afresh, so a wrong pick is not
-            // carried from one session into the next.
-            val uri = found[id] ?: (sameSong(title, artist, t.length, via)?.uri ?: return null).also { found[id] = it }
-            t.copy(uri = uri)
+        if (t.uri.startsWith("http://")) return Source(t.uri)
+        fileFor(t)?.let { said(id, it.uri); return Source(it.uri) }
+        fun here(s: HeardSong): Source {
+            heard.touch(s)
+            said(id, s.link.ifEmpty { "https://kept.here/" })
+            keys[id] = s.key
+            return Source(HeardStore.HERE + s.id, s.key)
         }
+        if (offline) return keptFor(t)?.let(::here)
+        val real = upload(t) ?: return keptFor(t)?.let(::here)
+        heard.of(HeardStore.idOf(real.uri))?.let { return here(it) }
+        val url = linkFor(real) ?: return keptFor(t)?.let(::here)
+        said(id, url)
+        val key = heard.begin(t, real.uri, url, streamArt[id].orEmpty())
+        if (key != null) keys[id] = key else keys.remove(id)
+        return Source(url, key)
+    }
+
+    /**
+     * [t] with the address of the upload it plays from, or null. A `find:` track -- one known by
+     * name -- is looked up at the moment it is about to play, so a fifty-song chart queued here
+     * costs one search per song actually heard. Blocking.
+     */
+    fun upload(t: Track): Track? {
+        if (!t.uri.startsWith(FIND)) return t
+        val via = streamer ?: finder ?: return null
+        val (title, artist) = t.uri.removePrefix(FIND).split('\u0001').let { it[0] to it.getOrElse(1) { "" } }
+        // Kept beside the entry, not written over its name: a saved queue
+        // keeps "find:" and is looked up afresh, so a wrong pick is not
+        // carried from one session into the next.
+        val uri = found[t.id] ?: (sameSong(title, artist, t.length, via)?.uri ?: return null).also { found[t.id] = it }
+        return t.copy(uri = uri)
+    }
+
+    /** A link another device can open for a queued song (casting), or null: a file's own address where it is one. Blocking. */
+    fun castLink(id: Long, plain: Boolean = false): String? {
+        val t = streamed[id] ?: return null
+        if (t.uri.startsWith("http://")) return t.uri
+        if (plain) return fileFor(t)?.uri ?: upload(t)?.let { u -> runCatching { (streamer ?: finder)?.plain(u) }.getOrNull() }?.also { said(id, it) }
+        return fileFor(t)?.uri ?: upload(t)?.let(::linkFor)?.also { said(id, it) }
+    }
+
+    /**
+     * A song's sound written into [to], from the kept copy of its upload or its link; the upload's
+     * address. [on] hears how many bytes have come of how many (0 where nobody says). Blocking; throws.
+     */
+    fun copySong(t: Track, to: java.io.File, on: (Long, Long) -> Unit = { _, _ -> }): String {
+        val real = if (t.uri.startsWith("http://")) t else upload(t) ?: throw java.io.IOException("no copy of it was found")
+        val kept = heard.of(HeardStore.idOf(real.uri))
+        val uri = kept?.let { HeardStore.HERE + it.id } ?: if (real.uri.startsWith("http://")) real.uri
+            else linkFor(real) ?: throw java.io.IOException("YouTube gave no sound for it")
+        val from = heard.over(upstream ?: MildPlayer.reads(context), write = false).createDataSource()
+        try {
+            val size = from.open(androidx.media3.datasource.DataSpec.Builder().setUri(uri).setKey(kept?.key).build())
+            var got = 0L
+            java.io.FileOutputStream(to).use { out ->
+                val buf = ByteArray(1 shl 16)
+                while (true) {
+                    val n = from.read(buf, 0, buf.size)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    got += n
+                    on(got, size.coerceAtLeast(0))
+                }
+            }
+            if (size > 0 && got < size) throw java.io.IOException("the stream ended early: $got of $size bytes")
+            if (got < 32 * 1024) throw java.io.IOException("the stream came back nearly empty")
+        } finally { runCatching { from.close() } }
+        return real.uri
+    }
+
+    /** The sound a queued song plays from here, for measuring its ends: its file, else its kept copy once that is whole. */
+    fun soundOf(mediaId: String, uri: android.net.Uri?): Edges.Sound? {
+        if (uri?.scheme == "content" || uri?.scheme == "file") return Edges.Sound(uri.toString(), uri)
+        val t = streamed[mediaId.toLongOrNull() ?: return null] ?: return null
+        fileFor(t)?.let { return Edges.Sound(it.uri, android.net.Uri.parse(it.uri)) }
+        val key = (keys[t.id] ?: keptFor(t)?.key)?.takeIf(heard::has) ?: return null
+        return Edges.Sound(HeardStore.HERE + key) { to -> heard.copy(key, to) }
+    }
+
+    /** The real link of an upload, or null. Blocking. */
+    fun linkFor(real: Track): String? {
+        val via = streamer ?: finder ?: return null
         return runCatching { via.resolve(real) }
             .onFailure { android.util.Log.w("MildStream", "resolve failed for ${real.uri}: $it") }
             .getOrNull().also { if (it == null) android.util.Log.w("MildStream", "no stream for ${real.title} (${real.uri})") }
     }
-
 
     // --------------------------------------------------------- resuming
 
@@ -886,6 +1176,20 @@ class Station private constructor(private val context: Context) {
             credits(m.groupValues[1].ifEmpty { m.groupValues[2] })
         }.toSet()
 
+        /** Heard this long, a streamed song is kept whole, ms. */
+        const val HEARD_AFTER = 20_000L
+        /** Songs fetched ahead where the setting was never touched, and at most. */
+        const val AHEAD = 2
+        const val AHEAD_MAX = 5
+        /** Into a song before the ones after it are fetched, and after a link is made before it is read, ms. */
+        private const val AHEAD_AFTER = 8_000L
+        private const val AHEAD_WAIT = 3_000L
+
+        /** Past a song's end by this much with nothing after it loaded: it is not going to move on, ms. */
+        private const val OVER = 2_000L
+        fun ranOut(at: Long, length: Long, loaded: Long): Boolean =
+            length != C.TIME_UNSET && length > 0 && loaded <= 0 && at > length + OVER
+
         /** The uri of a track known by name only: `find:<title>\u0001<artist>`. */
         const val FIND = "find:"
 
@@ -895,6 +1199,31 @@ class Station private constructor(private val context: Context) {
         fun get(context: Context): Station =
             one ?: synchronized(this) { one ?: Station(context.applicationContext).also { one = it } }
     }
+}
+
+/** At most this many of the same artist's songs before others, offline. */
+private const val SAME_ARTIST = 5
+
+/** Autoplay's picks from what is [here]: the desktop's `autoplay_offline`, for a song and its [genre]. */
+internal fun pickHere(anchor: Track, here: List<Track>, genre: String, genreOf: (Long) -> String, times: (Track) -> Int,
+                      seen: MutableSet<String>, need: Int, rnd: kotlin.random.Random = kotlin.random.Random): List<Track> {
+    val by = Autoplay.artistOf(anchor.artist)
+    val first = mutableListOf<Track>(); val near = mutableListOf<Track>(); val rest = mutableListOf<Track>()
+    for (t in here) {
+        if (t.artist.isBlank() || t.artist == "<unknown>" || Autoplay.keys(t.title).any { it in seen }) continue
+        (if (Autoplay.artistOf(t.artist) == by) first else if (genre.isNotEmpty() && genreOf(t.id) == genre) near else rest).add(t)
+    }
+    first.shuffle(rnd); near.shuffle(rnd); rest.shuffle(rnd)
+    rest.sortByDescending(times)
+    val out = mutableListOf<Track>()
+    for (t in first.take(SAME_ARTIST) + near + rest + first.drop(SAME_ARTIST)) {
+        if (out.size >= need) break
+        val keys = Autoplay.keys(t.title)
+        if (keys.any { it in seen }) continue
+        seen.addAll(keys)
+        out.add(t)
+    }
+    return out
 }
 
 /** A title as compared for "the same song": letters and digits, the bracketed part dropped. */

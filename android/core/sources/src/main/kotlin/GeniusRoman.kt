@@ -22,6 +22,58 @@ object GeniusRoman {
         return n.lowercase().filter { (it in 'a'..'z') || (it in '0'..'9') }
     }
 
+    private val BRACKETED = Regex("[(\\[（]")
+
+    /** Is the whole line one bracketed run, "(Ooh, ooh)" and nothing else? */
+    private fun wrapped(text: String): Boolean {
+        val line = text.trim()
+        if (!line.startsWith("(")) return false
+        var depth = 0
+        for ((i, ch) in line.withIndex()) {
+            if (ch == '(') depth++ else if (ch == ')' && --depth == 0) return i == line.length - 1
+        }
+        return false
+    }
+
+    /**
+     * Which of a reading's [words] are a bracketed run the line does not sing:
+     * in it more often than in the line's [text] and own [reading]. A line with
+     * brackets of its own has none.
+     */
+    private fun asides(words: List<String>, text: String, reading: String): Set<Int> {
+        if (BRACKETED.containsMatchIn(text)) return emptySet()
+        val runs = mutableListOf<List<Int>>()
+        var cur = mutableListOf<Int>()
+        var depth = 0
+        for ((w, word) in words.withIndex()) {
+            val opens = word.count { it == '(' || it == '[' }
+            if (depth > 0 || opens > 0) cur.add(w)
+            else if (cur.isNotEmpty()) { runs.add(cur); cur = mutableListOf() }
+            depth = maxOf(0, depth + opens - word.count { it == ')' || it == ']' })
+        }
+        if (cur.isNotEmpty()) runs.add(cur)
+        fun times(hay: String, k: String) = hay.split(k).size - 1
+        val said = key("$reading $text")
+        val whole = key(words.joinToString(" "))
+        return runs.filter { run ->
+            val k = key(run.joinToString(" ") { words[it] })
+            k.isNotEmpty() && times(whole, k) > times(said, k)
+        }.flatten().toSet()
+    }
+
+    /**
+     * A Genius reading without the ad-libs it writes into the line they answer,
+     * which the player draws as a backing line of their own. Kept whole when
+     * that would leave nothing; unwrapped when all of it is one.
+     */
+    fun unsung(reading: String, text: String, own: String): String {
+        val words = reading.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val gone = asides(words, text, own)
+        val left = words.filterIndexed { i, _ -> i !in gone }.joinToString(" ").let { if (key(it).isEmpty()) reading else it }
+        return if (wrapped(left) && !BRACKETED.containsMatchIn(text))
+            left.replace(Regex("[()（）]"), "").replace(Regex("\\s{2,}"), " ").trim() else left
+    }
+
     fun similar(a: String, b: String): Double {
         val ka = key(a)
         val kb = key(b)

@@ -29,7 +29,7 @@ needs that access because it's how Android shows an app what other players
 2. Install the APK.
 3. Turn **Scan apps with Play Protect** back on.
 
-Or, from a computer with USB debugging on: `adb install mild-lyrics-1.0.01.apk`.
+Or, from a computer with USB debugging on: `adb install mild-lyrics-1.0.1.apk`.
 
 On Android 13 and newer, the app may then not be allowed notification access
 ("Restricted setting"). Open **Settings ▸ Apps ▸ Mild Lyrics**, tap **⋮** in
@@ -48,6 +48,17 @@ the corner, choose **Allow restricted settings**, and grant the access again.
   where they have it
 - Follows Spotify and any other app that plays music, or plays songs itself:
   your own files, or streamed, with a queue and autoplay
+- Playlists of your own, and smart playlists that fill themselves from rules:
+  plays, skips, likes, artist, kind of lyrics
+- Songs downloaded to `Music/Mild Lyrics` with their names, covers and lyrics,
+  and an offline mode that keeps to what is on the phone
+- Opens pasted or shared links from Spotify, YouTube, Apple Music, SoundCloud,
+  TIDAL, Deezer, Qobuz, Bandcamp and song.link
+- An equaliser with presets, bass, clarity, stereo width and headphone sound,
+  for songs it plays itself
+- Plays on DLNA and Sonos speakers, and on Chromecasts
+- For your own music files: edit a file's title, artist, album and cover, and
+  find songs that are there twice
 - Romanisation for Japanese, Chinese, Korean, Cyrillic and Greek, and
   furigana
 - The PC app's lyric styles, album-colour backgrounds and visualiser
@@ -56,9 +67,19 @@ the corner, choose **Allow restricted settings**, and grant the access again.
 - Mild Connect: pair with the PC app and move playback between them
 - Listen along with friends
 - Floating mini player, and lyrics over other apps (also YouTube's captions)
-- Last.fm scrobbling, a lyric editor, a home-screen widget and a quick
-  settings tile
+- A lyric editor: time words by tapping along or on the song's waveform. It
+  opens and saves TTML, LRC, Enhanced LRC, ASS, KRC, QRC, YRC, LYS and SRT
+- Runs on Android TV, worked with the remote (by
+  [0xEEF](https://github.com/0xEEF)). A box that doesn't say it is a TV has a
+  switch: Settings ▸ Look ▸ TV mode
+- Last.fm scrobbling, a home-screen widget and a quick settings tile
 - Recognises a song by its sound when a player gives no name
+
+Mild Lyrics is unofficial: it is not made or endorsed by Spicy Lyrics, and uses
+the [Spicy Lyrics API](https://developers.spicylyrics.org) under its
+[terms](https://developers.spicylyrics.org/terms). So its syncs are shown and
+never saved, edited or exported, and nothing from it is kept more than 30 days
+after it was fetched.
 
 ## Permissions
 
@@ -66,11 +87,22 @@ Each is asked for when the part of the app that needs it is first used.
 
 - **Notification access**: to see what other apps are playing
 - **Music and audio**: to play songs stored on the phone
+- **Storage**, on Android 9 and older: to save downloads and change a file's
+  details
 - **Microphone**: recognising a song by sound, and the visualiser for
   other apps' music
 - **Display over other apps**: the mini player and lyrics over other apps
 - **Install unknown apps**: the updater
-- **Notifications**: the player's lock-screen controls
+- **Notifications**: the player's lock-screen controls, and how downloads are
+  doing
+
+## Privacy
+
+No accounts, no ads, no analytics. Nothing is looked up before you agree to
+which lyric sources get what you play. What Mild Lyrics' own server sees and
+keeps, and which services the app talks to, is in
+[PRIVACY.md](https://github.com/gcoolL/mild-lyrics/blob/main/PRIVACY.md), one
+page for the PC and the phone.
 
 ## Building
 

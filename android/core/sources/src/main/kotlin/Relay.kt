@@ -129,14 +129,7 @@ fun unlumpPieces(syls: List<Piece>): List<Piece> {
     for (y in syls) {
         var parts = LUMP.findAll(y.text).map { it.value }.toList()
         if (parts.size < 2) { out.add(y); continue }
-        // Punctuation on its own belongs to the word in front of it.
-        val joined = mutableListOf<String>()
-        for (piece in parts) {
-            if (joined.isNotEmpty() && piece.none { it.isLetterOrDigit() }) {
-                joined[joined.size - 1] = joined.last() + piece
-            } else joined.add(piece)
-        }
-        parts = joined
+        parts = joinMarks(parts)
         if (parts.size < 2) { out.add(y); continue }
 
         val span = maxOf(0.0, y.end - y.start)
@@ -158,6 +151,22 @@ fun unlumpPieces(syls: List<Piece>): List<Piece> {
     return out
 }
 
+private val TAIL_ASIDE = Regex("""\s*[(（\[【][^)）\]】]{1,60}[)）\]】]\s*$""")
+
+/**
+ * [cutAlong], or failing that the line without a trailing bracket the donor
+ * does not sing, the bracket riding on the last word as a guess (LUV U NEED
+ * U's "Okay (oh-ooh)").
+ */
+fun relay(text: String, syls: List<JsonObject>, floor: Double = RELAY_LIKE): List<Piece>? {
+    cutAlong(text, syls, floor)?.let { return it }
+    val tail = TAIL_ASIDE.find(text)?.range?.first ?: return null
+    if (lineKey(text.substring(0, tail)).isEmpty()) return null
+    val got = cutAlong(text.substring(0, tail), syls, floor)?.toMutableList() ?: return null
+    got[got.size - 1] = got.last().let { it.copy(text = it.text + text.substring(tail).trimEnd()) }
+    return unlumpPieces(got)
+}
+
 /**
  * Re-cut [text] along [syls]' boundaries, keeping our own characters.
  *
@@ -166,7 +175,7 @@ fun unlumpPieces(syls: List<Piece>): List<Piece> {
  * is worse: exact word matching drops every word the two sources spell
  * differently. The letters already carry the words with them.
  */
-fun relay(text: String, syls: List<JsonObject>, floor: Double = RELAY_LIKE): List<Piece>? {
+private fun cutAlong(text: String, syls: List<JsonObject>, floor: Double): List<Piece>? {
     val idx = text.indices.filter { text[it].isLetterOrDigit() }
     val spans = syls.map { it to lineKey(it.textOf("Text")) }.filter { it.second.isNotEmpty() }
     val ours = lineKey(text)
@@ -191,7 +200,15 @@ fun relay(text: String, syls: List<JsonObject>, floor: Double = RELAY_LIKE): Lis
         val s = spans[pairIdx].first
         val st = (s["StartTime"] as? JsonPrimitive)?.doubleOrNull ?: return null
         val en = (s["EndTime"] as? JsonPrimitive)?.doubleOrNull ?: return null
-        val stop = if (at < idx.size) idx[at] else text.length
+        var stop = if (at < idx.size) idx[at] else text.length
+        if (at in 1 until idx.size) {
+            // A mark that opens the next word goes with it, any other stays with this one.
+            val lo = idx[at - 1] + 1
+            var j = stop
+            while (j > lo && (text[j - 1].isWhitespace() || text[j - 1] in OPENS && j >= 2 && text[j - 2].isWhitespace())) j--
+            while (j < stop && text[j].isWhitespace()) j++
+            stop = j
+        }
         if (stop < cut) continue
         val piece = text.substring(cut, stop)
         if (lineKey(piece).isEmpty()) {

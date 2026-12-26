@@ -199,7 +199,7 @@ fun StatsPage(queue: Queue) {
                 Line2("${i + 1}", a, "$n plays") }
             if (f.topSongs.isNotEmpty()) item { Head("Top songs") }
             items(f.topSongs.size) { i -> val (r, n) = f.topSongs[i]
-                Line2("${i + 1}", r.title + " — " + r.artist, "$n×") }
+                Line2("${i + 1}", r.title + " · " + r.artist, "$n×") }
             item {
                 Box(Modifier.padding(top = 18.dp)) {
                     SmallButton("Save image", primary = true, icon = Icons.download) { Recap.share(ctx, Recap.image(p, f), p.label) }

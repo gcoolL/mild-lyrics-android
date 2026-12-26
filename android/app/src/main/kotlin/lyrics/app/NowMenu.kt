@@ -32,7 +32,7 @@ class NowMenu(
     val title: String, val artist: String, val album: String, val cover: Bitmap?,
     val liked: Boolean, val onLike: () -> Unit,
     val onArtist: () -> Unit, val onAlbum: () -> Unit, val onSongPage: () -> Unit, val onQueue: () -> Unit,
-    val onShareSong: () -> Unit,
+    val onShareSong: () -> Unit, val onPlaylist: () -> Unit,
     /** One line on where the words came from; [detail] is what each source said. */
     val status: String, val detail: String, val timedBy: String,
     val hasWords: Boolean, val hasDoc: Boolean,
@@ -49,6 +49,8 @@ class NowMenu(
     val onReport: () -> Unit, val onSettings: () -> Unit,
     /** The listening extras: loop, games, sleep, speed, recognise. */
     val extras: List<MenuEntry> = emptyList(),
+    /** Swaps a file's own lyrics and the sources', where the file has some. */
+    val fileWords: MenuEntry? = null,
 )
 
 /** One row the caller adds to a menu. */
@@ -57,10 +59,8 @@ class MenuEntry(val icon: ImageVector, val label: String, val sub: String? = nul
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NowMenuSheet(m: NowMenu, onClose: () -> Unit) {
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     fun go(f: () -> Unit) = { onClose(); f() }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = state,
-        modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars), containerColor = Mild.sheet) {
+    MildSheet(onClose = onClose, color = Mild.sheet) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             // The song, as the song menu shows it, with its heart.
             Row(Modifier.padding(start = 20.dp, end = 10.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -82,6 +82,7 @@ fun NowMenuSheet(m: NowMenu, onClose: () -> Unit) {
                 if (m.album.isNotBlank()) Item(Icons.disc, "Go to album", m.album, onClick = go(m.onAlbum))
                 Item(Icons.info, "Song page and credits", null, onClick = go(m.onSongPage))
                 Item(Icons.queue, "Up next", null, onClick = go(m.onQueue))
+                Item(Icons.plus, "Add to playlist", null, onClick = go(m.onPlaylist))
                 Item(Icons.share, "Share song", null, onClick = go(m.onShareSong))
 
                 Group("Lyrics")
@@ -89,6 +90,7 @@ fun NowMenuSheet(m: NowMenu, onClose: () -> Unit) {
                 Item(Icons.pencil, if (m.hasDoc) "Edit lyrics" else "Write lyrics", null, onClick = go(m.onEdit))
                 Item(Icons.search, "Search by hand", "When the song's name is not what it is called", onClick = go(m.onSearch))
                 Item(Icons.refresh, "Ask the sources again", null, onClick = go(m.onReload))
+                m.fileWords?.let { e -> Item(e.icon, e.label, e.sub, onClick = go(e.onClick)) }
                 if (m.reviewCount > 0) Item(Icons.flag, "Check the timing",
                     "${m.reviewCount} place${if (m.reviewCount == 1) "" else "s"} that may be off", onClick = go(m.onReview))
                 if (m.hasWords) Item(Icons.copy, "Copy all lyrics", null, onClick = go(m.onCopyAll))

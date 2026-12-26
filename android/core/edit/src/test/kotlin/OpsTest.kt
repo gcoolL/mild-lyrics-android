@@ -16,6 +16,7 @@ class OpsTest {
     @Test
     fun everyOpMatchesTheDesktop() {
         if (Goldens.skip("ops.json")) return
+        lyrics.document.japaneseReader = lyrics.syllables.DictionaryReader
         val rows = Goldens.load("ops.json").map { it.jsonObject }
         val base = rows.filter { it.str("op") == "_before" }
             .associate { it.str("file") to it["after"]!!.jsonObject }

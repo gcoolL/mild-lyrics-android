@@ -11,7 +11,7 @@ question worth asking.
     python3 android/tools/dump_goldens.py --songs 6   # a quick cut
 
 Five sets, `document` `sources` `syllables` `clock` `media`. The first three
-need only `lyric_sources` and `spicy_lyrics`, which are stdlib-only and import
+need only `lyric_sources` and `lyric_doc`, which are stdlib-only and import
 in 0.06s. `clock` and `media` need `lyrics_gui` and therefore PyQt6, imported
 inside those functions under `QT_QPA_PLATFORM=offscreen` and
 `MILD_LYRICS_LINK_PORT=0` -- port 0 dials nothing, so a dump cannot push at a
@@ -190,7 +190,7 @@ and `aPlayingSessionKeepsUpWithTheClock` pins which one is in play.
 
 `close_holes`, `no_overlap` and `quiet_marks` have no caller in
 `lyric_sources.py` at all -- only `unlump` does, inside `_blend`. The player
-applies them, in `Fetcher._shaped` (`lyrics_gui.py:6280`), and the order and
+applies them, in `Fetcher._shaped` (`viewer/fetch_words.py`), and the order and
 the gates are the substance:
 
     fold = fold_wanted and needs_adlibs(body)
@@ -857,11 +857,23 @@ install of it:
 | pop | **0** -- off |
 | rise | 1.0 |
 | glow / word_glow | 1.0 / 0.4 |
-| syll_hold | 0.3 -- emphasis at the syllable |
 | sung / duet colour | `auto` / `album tint` |
 | romanisation | `under`, furigana on |
 | scroll lead | 0.1 |
 | focus | 0 -- the whole column |
+
+`syll_hold` 0.3 was in that file too, and is gone (2026-12-23). The desktop
+dropped it soon after ("Hold per syllable"), so its amll column judges the WORD
+by Shortest pop; the phone went on judging each syllable, with no preset or
+desktop copy ever putting it back, and lit 18,985 words over the desktop's own
+files where the desktop at 0.7s lights 4,535. Every test had it at 0.
+`AmllWordsTest` now asks whole rows against the desktop (`dump_amll.py`), and
+`WordEmphasisTest` draws through the app's own default settings.
+
+To look at the column rather than test it, draw it on the GPU: on a software
+canvas an ALPHA_8 picture under a gradient (`Flow.glide`) takes the gradient in
+the picture's own space, so a whole syllable looks lit at once. It is not, on a
+phone.
 
 Three things had to be ported before those settings could mean anything, all
 of them things the defaults table had left switched off:
@@ -1134,3 +1146,20 @@ definition. What makes the desktop's livelier is the **visualiser** -- `viz`
 on a phone. The mesh now takes `bg_dim` over the top as `scene_layer` does, and
 the header's cover is 72dp rather than 54dp. Motion artwork is still the one
 piece of the plan's liveliness that is not ported.
+
+## 2026-12-24: the desktop's big files are folders
+
+`lyric_sources`, `lyrics_gui`, `renderers`, `stream_source`, `home_page` and `editor/ops` are each spread over a
+folder now, and their front doors pass on only what the desktop itself uses. `desk.py`'s `whole(name)` answers for
+every file of one: a private name is found wherever it is, and setting one (`LS._get = fake`, `RD.blit`, `L.mono`)
+reaches every file that took it. Set on the front door alone it changes nothing, silently, and a dump then asks the
+network or runs on the real clock. It works on the older one-file desktop too, and without `lyrics_gui.py`.
+
+Every dump but `dump_autoplay.py`, `dump_ear.py` and `dump_lyricsfile.py` (they need the network or files of their own)
+was run on the desktop before and after: the same goldens to the byte, but for `live.json`, which lists fewer requests.
+Apple's page and the amll-ttml-db index are not asked again right after a failure any more.
+
+Later that day the desktop's loose files went into folders as well (`home_data` is `music/home_data.py`, `spotify_match`
+`editor/versions/spotify_match.py`, and so on; the table is in the desktop's `docs/style.md`). The dumps import them from
+there, so they need a desktop checkout from after that. `split_word`, `duplicate_lines` and `delete_lines` have no caller
+left on the desktop and stay there for `dump_goldens.py`, which `OpsTest` and the phone's editor are checked against.

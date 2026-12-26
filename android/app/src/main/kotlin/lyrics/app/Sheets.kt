@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -55,11 +56,9 @@ data class LineActions(
 fun LineSheet(line: String, act: LineActions, onClose: () -> Unit) {
     val context = LocalContext.current
     var editing by remember { mutableStateOf(false) }
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     fun go(f: () -> Unit) = { onClose(); f() }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = state,
-        modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars), containerColor = Mild.sheet) {
-        Column(Modifier.padding(bottom = 24.dp)) {
+    MildSheet(onClose = onClose, color = Mild.sheet) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             Text("\u201c$line\u201d", color = Mild.t, fontSize = 19.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(start = 22.dp, end = 22.dp, bottom = 10.dp))
             MenuItem(Icons.play, "Play from this line", null, null, go(act.onSeek))
@@ -86,36 +85,36 @@ fun LineSheet(line: String, act: LineActions, onClose: () -> Unit) {
 
 /** What the viewer knows about where these words came from -- the desktop's song info (I). */
 @Composable
-fun SongInfo(title: String, artist: String, album: String, held: Lyrics.Held?, onClose: () -> Unit,
+fun SongInfo(title: String, artist: String, album: String, held: Lyrics.Held?, sound: String, onClose: () -> Unit,
              card: (suspend () -> Pair<lyrics.sources.Card?, List<String>>)? = null) {
     val body = held?.body
     var got by remember { mutableStateOf<Pair<lyrics.sources.Card?, List<String>>?>(null) }
     LaunchedEffect(Unit) { if (card != null) got = runCatching { card() }.getOrNull() }
     val doc = lyrics.document.payload(body)
-    val writers = (doc["SongWriters"] as? kotlinx.serialization.json.JsonArray).orEmpty()
-        .mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+    val writers = lyrics.sources.writersOf(body)
     val makers = lyrics.sources.creditsOf(body).map { it.name }.filter { it.isNotEmpty() }
-    AlertDialog(onDismissRequest = onClose, title = { Text(title.ifEmpty { "Song info" }) },
-        text = {
-            Column {
-                Text(artist, color = Ink.text)
-                if (album.isNotEmpty()) Text(album, color = DIM)
-                Spacer(Modifier.height(10.dp))
-                Text("Lyrics: ${held?.from?.ifEmpty { "—" } ?: "—"} (${held?.quality ?: "none"})", color = Ink.text)
-                if (makers.isNotEmpty()) Text("Timed by ${makers.joinToString(", ")}", color = DIM)
-                val allWriters = writers.ifEmpty { got?.second.orEmpty() }
-                if (allWriters.isNotEmpty()) Text("Written by ${allWriters.joinToString(", ")}", color = DIM)
-                got?.first?.let { c ->
-                    if (c.album.isNotEmpty() && album.isEmpty()) Text("On ${c.album}", color = DIM)
-                    c.explicit?.let { Text(if (it) "Explicit" else "Clean", color = DIM) }
-                    Text("Card from ${c.from}", color = DIM, fontSize = 11.sp)
-                }
-                if (card != null && got == null) Text("Asking the catalogues…", color = DIM, fontSize = 11.sp)
-                val lines = lyrics.document.items(doc).size
-                Text("$lines lines", color = DIM)
-            }
-        },
-        confirmButton = { TextButton(onClick = onClose) { Text("Close") } })
+    val c = got?.first
+    val lines = lyrics.document.items(doc).size
+    MildDialog(title.ifEmpty { "Song info" }, "Close", cancel = "", onConfirm = onClose, onDismiss = onClose,
+               note = listOf(artist, album.ifEmpty { c?.album.orEmpty() }).filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { null }) {
+        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            if (sound.isNotEmpty()) Fact("Sound", sound)
+            Fact("Lyrics", listOf(held?.from.orEmpty(), Kinds.label(held?.quality ?: "none")).filter { it.isNotEmpty() }.joinToString("\n"))
+            if (lines > 0) Fact("Lines", "$lines")
+            if (makers.isNotEmpty()) Fact("Timed by", makers.joinToString(", "))
+            val allWriters = writers.ifEmpty { got?.second.orEmpty() }
+            if (allWriters.isNotEmpty()) Fact("Written by", allWriters.joinToString(", "))
+            c?.explicit?.let { Fact("Version", if (it) "Explicit" else "Clean") }
+            if (c != null) Text("Details from ${c.from}", color = Mild.t(0.5f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            else if (card != null && got == null) Text("Asking the catalogues…", color = Mild.t(0.5f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
+private fun Fact(name: String, value: String) = Row(Modifier.fillMaxWidth()) {
+    Text(name, color = Mild.t(0.55f), fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(86.dp))
+    Text(value, color = Mild.t, fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
 }
 
 /**
@@ -124,17 +123,25 @@ fun SongInfo(title: String, artist: String, album: String, held: Lyrics.Held?, o
  * song is, and that correction is kept for this track from then on.
  */
 @Composable
-fun ManualSearch(title: String, artist: String, onSearch: (String, String) -> Unit, onClose: () -> Unit) {
+fun ManualSearch(title: String, artist: String, spotify: String, onSearch: (String, String, String) -> Unit, onClose: () -> Unit) {
     var t by remember { mutableStateOf(title) }
     var a by remember { mutableStateOf(artist) }
-    val go = { onSearch(t.trim(), a.trim()); onClose() }
-    MildDialog("Search by hand", "Search", onConfirm = go, onDismiss = onClose, enabled = t.isNotBlank(),
+    var sp by remember { mutableStateOf(spotify) }
+    // A Spotify field holding something that is not a track: said, not dropped quietly.
+    val spOk = sp.isBlank() || lyrics.sources.spotifyTrackIdOf(sp) != null
+    val ready = t.isNotBlank() && spOk
+    val go = { onSearch(t.trim(), a.trim(), sp.trim()); onClose() }
+    MildDialog("Search by hand", "Search", onConfirm = go, onDismiss = onClose, enabled = ready,
                note = "Kept for this track, so it is found this way next time too.") {
         FieldLabel("TITLE")
         MildField(t, { t = it }, "Title")
         Spacer(Modifier.height(12.dp))
         FieldLabel("ARTIST")
-        MildField(a, { a = it }, "Artist", onDone = { if (t.isNotBlank()) go() })
+        MildField(a, { a = it }, "Artist")
+        Spacer(Modifier.height(12.dp))
+        FieldLabel("SPOTIFY")
+        MildField(sp, { sp = it }, "Track link or id, for Spicy Lyrics", onDone = { if (ready) go() })
+        if (!spOk) Text("Not a Spotify track link or id", color = Mild.t(0.62f), fontSize = 12.sp)
     }
 }
 
@@ -194,9 +201,7 @@ fun diagnostics(
 @Composable
 fun ReviewSheet(marks: List<lyrics.sources.Mark>, onJump: (Double) -> Unit, onClose: () -> Unit) {
     var level by remember { mutableStateOf("all") }
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = state,
-        modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars), containerColor = Mild.sheet) {
+    MildSheet(onClose = onClose, color = Mild.sheet) {
         Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
             val counts = marks.groupingBy { it.level }.eachCount()
             Text("Timing check", color = Mild.t, fontSize = 22.sp, fontWeight = FontWeight.Black)
@@ -231,7 +236,33 @@ fun ReviewSheet(marks: List<lyrics.sources.Mark>, onJump: (Double) -> Unit, onCl
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GesturesSheet(onClose: () -> Unit) {
-    val rows = listOf(
+    val keyboard = listOf(
+        "Space · N · P" to "play/pause · next · previous",
+        "↑ ↓ · ← →" to "previous or next line · five seconds back or on",
+        "[ ] · Shift+[ ] · 0" to "this song 50 ms earlier or later · 10 ms · clear",
+        "C · R · S · I" to "copy the lyrics · reload · save .ttml · song info",
+        "F · /" to "fullscreen · search by hand",
+    )
+    // A TV has a remote for the fingers, and its arrows go from control to control.
+    val rows = if (isTv()) listOf(
+        "Songs" to listOf(
+            "OK" to "play it",
+            "Hold OK, or the menu key" to "play it next, add it to the queue, like it, go to its artist or album, make a queue from it",
+            "Right" to "its ⋯, the same",
+        ),
+        "The lyrics" to listOf(
+            "Right from the player" to "onto the words",
+            "Up and down" to "previous or next line",
+            "OK" to "play or pause",
+            "Left" to "back to the player",
+            "Aa" to "the lyric style, text size, romanisation and cover colours, seen live on the song",
+        ),
+        "The player" to listOf(
+            "Left and right on the progress bar" to "five seconds back or on",
+            "OK on a handle in the queue" to "pick the song up; up and down move it, OK puts it down",
+        ),
+        "With a keyboard" to keyboard.filter { "↑" !in it.first },
+    ) else listOf(
         "The lyrics" to listOf(
             "Tap a line" to "jump the song to it",
             "Double-tap" to "play or pause",
@@ -263,17 +294,9 @@ fun GesturesSheet(onClose: () -> Unit) {
             "Drag an edge on the waveform" to "move when that syllable starts or ends",
             "Pinch the waveform" to "zoom",
         ),
-        "With a keyboard" to listOf(
-            "Space · N · P" to "play/pause · next · previous",
-            "↑ ↓ · ← →" to "previous or next line · five seconds back or on",
-            "[ ] · Shift+[ ] · 0" to "this song 50 ms earlier or later · 10 ms · clear",
-            "C · R · S · I" to "copy the lyrics · reload · save .ttml · song info",
-            "F · /" to "fullscreen · search by hand",
-        ),
+        "With a keyboard" to keyboard,
     )
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = state,
-        modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars), containerColor = Mild.sheet) {
+    MildSheet(onClose = onClose, color = Mild.sheet) {
         androidx.compose.foundation.lazy.LazyColumn(Modifier.padding(bottom = 24.dp)) {
             item { Text("Gestures", color = Mild.t, fontSize = 22.sp, fontWeight = FontWeight.Black,
                         modifier = Modifier.padding(start = 22.dp, bottom = 4.dp)) }
@@ -282,7 +305,7 @@ fun GesturesSheet(onClose: () -> Unit) {
                             letterSpacing = 1.sp, modifier = Modifier.padding(start = 22.dp, top = 18.dp, bottom = 4.dp)) }
                 items(list.size) { k ->
                     val (what, does) = list[k]
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 7.dp)) {
+                    Column(Modifier.fillMaxWidth().tvKeys { false }.padding(horizontal = 22.dp, vertical = 7.dp)) {
                         Text(what, color = Mild.t, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                         Text(does, color = Mild.t(0.55f), fontSize = 13.5.sp, lineHeight = 18.sp)
                     }

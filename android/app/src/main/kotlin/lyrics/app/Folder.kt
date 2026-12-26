@@ -18,7 +18,8 @@ fun rememberFolderPicker(onPicked: (String) -> Unit): () -> Unit {
         val id = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return@rememberLauncherForActivityResult
         onPicked(id.substringAfter(':', "").trim('/'))
     }
-    return { pick.launch(null) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    return { pick.pick(ctx, null) }
 }
 
 /** How a chosen folder reads on screen. */

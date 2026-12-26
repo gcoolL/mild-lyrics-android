@@ -130,19 +130,7 @@ fun restream(base: List<JsonObject>, donor: List<JsonObject>,
         val take = syls.subList(lo.coerceAtMost(syls.size), (got[1] + 1).coerceAtMost(syls.size))
         if (take.isEmpty()) { out.add(null); continue }
         seen = got[1]
-        val start = take.first().numOf("StartTime")
-        val end = take.maxOf { y ->
-            (y["EndTime"] as? JsonPrimitive)?.doubleOrNull ?: y.numOf("StartTime")
-        }
-        out.add(buildJsonObject {
-            put("Text", syllablesText(take))
-            put("_recut", true)
-            put("StartTime", start); put("EndTime", end)
-            put("Lead", buildJsonObject {
-                put("Syllables", JsonArray(take))
-                put("StartTime", start); put("EndTime", end)
-            })
-        })
+        out.add(recutLine(take))
     }
     return if (out.any { it != null }) out else null
 }
